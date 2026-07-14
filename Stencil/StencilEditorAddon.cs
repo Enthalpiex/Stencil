@@ -17,6 +17,7 @@ namespace Stencil
         private EditorWindowState _state;
         private EditorWindowController _controller;
         private KspReferenceModelRuntime _runtime;
+        private ReferenceModelPersistenceService _persistence;
         private Rect _windowRect;
         private int _windowId;
         private ApplicationLauncherButton _appButton;
@@ -34,10 +35,15 @@ namespace Stencil
         private bool _isSliceVisible;
         private Vector2 _sliceScroll;
 
+        private Rect _settingsRect;
+        private int _settingsWindowId;
+        private bool _isSettingsVisible;
+
         private GUIStyle _windowStyle;
         private GUIStyle _labelStyle;
         private GUIStyle _buttonStyle;
         private GUIStyle _textFieldStyle;
+        private Texture2D _colorWheelTexture;
 
         private const float OpacityStep = 0.05f;
         private const float ScaleStep = 0.001f;
@@ -52,6 +58,13 @@ namespace Stencil
         private string _colorHexInput;
         private Vector2 _mainScroll;
         private string _titleText;
+        private bool _mainAdvancedVisible;
+        private bool _colorPickerVisible;
+        private bool _sliceColorPickerVisible;
+
+        private float _uiScale;
+        private string _uiScaleInput;
+        private bool _stylesDirty;
 
         private string _sliceApx;
         private string _sliceApy;
@@ -65,8 +78,31 @@ namespace Stencil
         private string _sliceBrx;
         private string _sliceBry;
         private string _sliceBrz;
+        private string _sliceLineColorHexInput;
+        private string _sliceLineWidthInput;
+        private bool _slicePlaneASelected = true;
+        private bool _sliceAdvancedVisible;
 
         private bool _inputLocked;
+        private bool _isLoadingSavedModels;
+        private bool _saveDirty;
+        private float _lastSaveRequestTime;
+        private string _currentVesselKey;
+        private string _loadedVesselKey;
+        private bool _isGizmoVisible = true;
+        private KeyCode _togglePanelKey = KeyCode.F5;
+        private KeyCode _toggleGizmoKey = KeyCode.F6;
+        private HotkeyBindingTarget _hotkeyRecordingTarget = HotkeyBindingTarget.None;
+
+        private const float AutoSaveDelaySeconds = 1.5f;
+        private const string EditorSettingsFileName = "editor-settings.cfg";
+
+        private enum HotkeyBindingTarget
+        {
+            None,
+            TogglePanel,
+            ToggleGizmo
+        }
 
         private static string T(string key, params object[] args)
         {
@@ -79,6 +115,10 @@ namespace Stencil
             _state = new EditorWindowState();
             _controller = new EditorWindowController(_service, _state);
             _runtime = new KspReferenceModelRuntime(_service);
+            _persistence = new ReferenceModelPersistenceService();
+            _service.ModelAdded += OnReferenceModelChanged;
+            _service.ModelRemoved += OnReferenceModelRemoved;
+            _service.ModelUpdated += OnReferenceModelChanged;
             _runtime.Start();
             _iconProvider = new StencilIconProvider();
 
@@ -88,6 +128,8 @@ namespace Stencil
             _pickerWindowId = Guid.NewGuid().GetHashCode();
             _sliceRect = new Rect(900f, 600f, 560f, 520f);
             _sliceWindowId = Guid.NewGuid().GetHashCode();
+            _settingsRect = new Rect(980f, 120f, 420f, 310f);
+            _settingsWindowId = Guid.NewGuid().GetHashCode();
             _pathInput = string.Empty;
             _pickerFiles = new string[0];
             _state.Hide();
@@ -97,7 +139,9 @@ namespace Stencil
             _moveStepInput = "0.25";
             _rotateStepInput = "15";
             _colorHexInput = "#FFFFFF";
-            _titleText = "Stencil v" + GetDisplayVersion() + " Beta";
+            _titleText = "Stencil v" + GetDisplayVersion() + "-Beta";
+            _uiScale = 0.7f;
+            _uiScaleInput = "0.70";
 
             _sliceApx = "0";
             _sliceApy = "0";
@@ -111,16 +155,44 @@ namespace Stencil
             _sliceBrx = "0";
             _sliceBry = "180";
             _sliceBrz = "0";
+            _sliceLineColorHexInput = "#FF6B14";
+            _sliceLineWidthInput = "1";
+
+            LoadEditorSettings();
         }
 
         private void Update()
         {
             EnsureAppButton();
+            HandleHotkeys();
+            if (_runtime != null)
+            {
+                _runtime.SetPointerBlockedByUi(IsPointerOverStencilWindow());
+                _runtime.SetGizmoVisible(_isGizmoVisible);
+                _runtime.SetSelectedModel(_state.SelectedModelId);
+                var selected = _controller.GetSelectedModelOrNull();
+                _runtime.SetSliceGizmo(_isSliceVisible && selected != null && selected.SliceMode != ReferenceSliceMode.All, _slicePlaneASelected);
+                _runtime.Tick();
+            }
+
+            UpdateEditorInputLock();
+            UpdateVesselPersistence();
+            FlushAutoSaveIfNeeded(false);
+        }
+
+        private bool IsPointerOverStencilWindow()
+        {
+            var point = new Vector2(UnityEngine.Input.mousePosition.x, Screen.height - UnityEngine.Input.mousePosition.y);
+            return (_state.IsVisible && _windowRect.Contains(point)) ||
+                   (_isPickerVisible && _pickerRect.Contains(point)) ||
+                   (_isSliceVisible && _sliceRect.Contains(point)) ||
+                   (_isSettingsVisible && _settingsRect.Contains(point));
         }
 
         private void OnGUI()
         {
             EnsureStyles();
+            ProcessHotkeyRecording();
 
             if (_state.IsVisible)
             {
@@ -138,7 +210,12 @@ namespace Stencil
                 _sliceRect = GUILayout.Window(_sliceWindowId, _sliceRect, DrawSliceWindow, "Slice", _windowStyle);
             }
 
-            UpdatePanelInputLockFromGui();
+            if (_isSettingsVisible)
+            {
+                _settingsRect = GUILayout.Window(_settingsWindowId, _settingsRect, DrawSettingsWindow, "Settings", _windowStyle);
+            }
+
+            UpdateEditorInputLock();
         }
 
         private void OnDestroy()
@@ -151,11 +228,153 @@ namespace Stencil
 
             RemovePanelInputLock();
 
+            FlushAutoSaveIfNeeded(true);
+
+            if (_service != null)
+            {
+                _service.ModelAdded -= OnReferenceModelChanged;
+                _service.ModelRemoved -= OnReferenceModelRemoved;
+                _service.ModelUpdated -= OnReferenceModelChanged;
+            }
+
             if (_runtime != null)
             {
                 _runtime.Dispose();
                 _runtime = null;
             }
+
+            SaveEditorSettings();
+        }
+
+        private void OnReferenceModelChanged(ReferenceModel model)
+        {
+            MarkAutoSaveDirty();
+        }
+
+        private void OnReferenceModelRemoved(Guid id)
+        {
+            MarkAutoSaveDirty();
+        }
+
+        private void MarkAutoSaveDirty()
+        {
+            if (_isLoadingSavedModels)
+            {
+                return;
+            }
+
+            _saveDirty = true;
+            _lastSaveRequestTime = Time.realtimeSinceStartup;
+        }
+
+        private void UpdateVesselPersistence()
+        {
+            var vesselKey = GetCurrentVesselKey();
+            if (string.IsNullOrWhiteSpace(vesselKey))
+            {
+                return;
+            }
+
+            if (string.Equals(_currentVesselKey, vesselKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            FlushAutoSaveIfNeeded(true);
+            _currentVesselKey = vesselKey;
+
+            if (string.Equals(_loadedVesselKey, vesselKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            try
+            {
+                _isLoadingSavedModels = true;
+                var loaded = _persistence.LoadForVessel(vesselKey, _service);
+                _loadedVesselKey = vesselKey;
+                _saveDirty = false;
+                if (loaded > 0)
+                {
+                    _state.SetStatus("Loaded saved references: " + loaded.ToString(CultureInfo.InvariantCulture));
+                    _selectedForInputs = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not load saved reference models for vessel " + vesselKey + ". " + ex.Message);
+            }
+            finally
+            {
+                _isLoadingSavedModels = false;
+            }
+        }
+
+        private void FlushAutoSaveIfNeeded(bool force)
+        {
+            if (!_saveDirty || _persistence == null || _service == null || string.IsNullOrWhiteSpace(_currentVesselKey))
+            {
+                return;
+            }
+
+            if (!force && Time.realtimeSinceStartup - _lastSaveRequestTime < AutoSaveDelaySeconds)
+            {
+                return;
+            }
+
+            try
+            {
+                _persistence.SaveForVessel(_currentVesselKey, _service.Models);
+                _saveDirty = false;
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not save reference models for vessel " + _currentVesselKey + ". " + ex.Message);
+            }
+        }
+
+        private static string GetCurrentVesselKey()
+        {
+            try
+            {
+                if (EditorLogic.fetch == null || EditorLogic.fetch.ship == null)
+                {
+                    return null;
+                }
+
+                var shipName = EditorLogic.fetch.ship.shipName;
+                if (string.IsNullOrWhiteSpace(shipName))
+                {
+                    return null;
+                }
+
+                return SanitizeVesselKey(shipName);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not resolve current vessel key. " + ex.Message);
+                return null;
+            }
+        }
+
+        private static string SanitizeVesselKey(string shipName)
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            var chars = shipName.Trim().ToCharArray();
+            for (var i = 0; i < chars.Length; i++)
+            {
+                for (var j = 0; j < invalid.Length; j++)
+                {
+                    if (chars[i] == invalid[j])
+                    {
+                        chars[i] = '_';
+                        break;
+                    }
+                }
+            }
+
+            var key = new string(chars).Trim();
+            return string.IsNullOrWhiteSpace(key) ? null : key;
         }
 
         private void EnsureAppButton()
@@ -201,14 +420,66 @@ namespace Stencil
 
         private void OnAppButtonOn()
         {
-            _state.Show();
+            ShowMainPanel();
         }
 
         private void OnAppButtonOff()
         {
+            HideMainPanel();
+        }
+
+        private void ShowMainPanel()
+        {
+            _state.Show();
+            SetAppButtonState(true);
+        }
+
+        private void HideMainPanel()
+        {
             _state.Hide();
             _isPickerVisible = false;
             _isSliceVisible = false;
+            _isSettingsVisible = false;
+            SetAppButtonState(false);
+        }
+
+        private void ToggleMainPanel()
+        {
+            if (_state.IsVisible)
+            {
+                HideMainPanel();
+            }
+            else
+            {
+                ShowMainPanel();
+            }
+        }
+
+        private void ToggleGizmoVisibility()
+        {
+            _isGizmoVisible = !_isGizmoVisible;
+            if (_runtime != null)
+            {
+                _runtime.SetGizmoVisible(_isGizmoVisible);
+            }
+        }
+
+        private void HandleHotkeys()
+        {
+            if (_hotkeyRecordingTarget != HotkeyBindingTarget.None)
+            {
+                return;
+            }
+
+            if (UnityEngine.Input.GetKeyDown(_togglePanelKey))
+            {
+                ToggleMainPanel();
+            }
+
+            if (UnityEngine.Input.GetKeyDown(_toggleGizmoKey))
+            {
+                ToggleGizmoVisibility();
+            }
         }
 
         private void DrawWindow(int id)
@@ -219,6 +490,13 @@ namespace Stencil
             _mainScroll = GUILayout.BeginScrollView(_mainScroll, GUILayout.ExpandHeight(true));
 
             GUILayout.Label(_titleText, _labelStyle);
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(T("button.settings"), _buttonStyle))
+            {
+                _isSettingsVisible = !_isSettingsVisible;
+            }
+            GUILayout.EndHorizontal();
 
             GUILayout.Label(T("label.importFormats"), _labelStyle);
             GUILayout.Label(string.IsNullOrWhiteSpace(_pathInput) ? T("label.noFileSelected") : Path.GetFileName(_pathInput), _labelStyle);
@@ -235,6 +513,11 @@ namespace Stencil
                 Guid importedId;
                 string error;
                 var ok = _controller.TryImportFromPendingPath(out importedId, out error);
+                if (ok)
+                {
+                    var importHeight = EditorDriver.editorFacility == EditorFacility.SPH ? 10f : 15f;
+                    _controller.MoveSelected(new Float3(0f, importHeight, 0f));
+                }
             }
             GUI.enabled = true;
 
@@ -268,7 +551,28 @@ namespace Stencil
                 EnsureSelectedInputs(selected);
 
                 GUILayout.Space(8f);
-                GUILayout.Label("Opacity", _labelStyle);
+                GUILayout.Label(T("label.position", selected.Transform.Position.X.ToString("0.###", CultureInfo.InvariantCulture), selected.Transform.Position.Y.ToString("0.###", CultureInfo.InvariantCulture), selected.Transform.Position.Z.ToString("0.###", CultureInfo.InvariantCulture)), _labelStyle);
+                GUILayout.Label(T("label.rotation", selected.Transform.RotationEuler.X.ToString("0.###", CultureInfo.InvariantCulture), selected.Transform.RotationEuler.Y.ToString("0.###", CultureInfo.InvariantCulture), selected.Transform.RotationEuler.Z.ToString("0.###", CultureInfo.InvariantCulture)), _labelStyle);
+
+                if (GUILayout.Button(_mainAdvancedVisible ? T("button.hideAdvanced") : T("button.showAdvanced"), _buttonStyle))
+                {
+                    _mainAdvancedVisible = !_mainAdvancedVisible;
+                }
+
+                if (_mainAdvancedVisible)
+                {
+                    GUILayout.Label(T("label.moveStep"), _labelStyle);
+                    _moveStepInput = DrawLargeTextField(_moveStepInput);
+                    DrawTransformNudgeButtons(true);
+
+                    GUILayout.Space(4f);
+                    GUILayout.Label(T("label.rotateStep"), _labelStyle);
+                    _rotateStepInput = DrawLargeTextField(_rotateStepInput);
+                    DrawTransformNudgeButtons(false);
+                }
+
+                GUILayout.Space(4f);
+                GUILayout.Label(T("label.opacity"), _labelStyle);
                 DrawNumberAdjustRow(
                     ref _opacityInput,
                     OpacityStep,
@@ -278,33 +582,17 @@ namespace Stencil
                     "0.00");
 
                 GUILayout.Space(4f);
-                GUILayout.Label("Scale (uniform)", _labelStyle);
+                GUILayout.Label(T("label.scaleUniform"), _labelStyle);
                 DrawNumberAdjustRow(
                     ref _scaleInput,
                     ScaleStep,
                     0.001f,
-                    100f,
+                    float.MaxValue,
                     functionValue => _controller.SetSelectedUniformScale(functionValue),
                     "0.###");
 
                 GUILayout.Space(4f);
-                GUILayout.Label("Move step", _labelStyle);
-                _moveStepInput = DrawLargeTextField(_moveStepInput);
-                GUILayout.Label("Position X:" + selected.Transform.Position.X.ToString("0.###", CultureInfo.InvariantCulture) +
-                                " Y:" + selected.Transform.Position.Y.ToString("0.###", CultureInfo.InvariantCulture) +
-                                " Z:" + selected.Transform.Position.Z.ToString("0.###", CultureInfo.InvariantCulture), _labelStyle);
-                DrawTransformNudgeButtons(true);
-
-                GUILayout.Space(4f);
-                GUILayout.Label("Rotate step (deg)", _labelStyle);
-                _rotateStepInput = DrawLargeTextField(_rotateStepInput);
-                GUILayout.Label("Rotation X:" + selected.Transform.RotationEuler.X.ToString("0.###", CultureInfo.InvariantCulture) +
-                                " Y:" + selected.Transform.RotationEuler.Y.ToString("0.###", CultureInfo.InvariantCulture) +
-                                " Z:" + selected.Transform.RotationEuler.Z.ToString("0.###", CultureInfo.InvariantCulture), _labelStyle);
-                DrawTransformNudgeButtons(false);
-
-                GUILayout.Space(4f);
-                GUILayout.Label("Quick Align", _labelStyle);
+                GUILayout.Label(T("label.quickAlign"), _labelStyle);
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button("Front", _buttonStyle)) { SetSelectedRotationAbsolute(new Float3(0f, 0f, 0f)); }
                 if (GUILayout.Button("Back", _buttonStyle)) { SetSelectedRotationAbsolute(new Float3(0f, 180f, 0f)); }
@@ -317,31 +605,25 @@ namespace Stencil
                 GUILayout.EndHorizontal();
 
                 GUILayout.Space(4f);
-                GUILayout.Label("Display Mode", _labelStyle);
+                GUILayout.Label(T("label.displayMode"), _labelStyle);
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button("Outer", _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.OuterShell); }
                 if (GUILayout.Button("Mixed", _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.Mixed); }
                 GUILayout.EndHorizontal();
 
                 GUILayout.Space(4f);
-                GUILayout.Label("Color (#RRGGBB or #RRGGBBAA)", _labelStyle);
+                GUILayout.Label(T("label.color"), _labelStyle);
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button(T("button.colorPicker"), _buttonStyle)) _colorPickerVisible = !_colorPickerVisible;
+                if (GUILayout.Button(T("color.white"), _buttonStyle)) ApplyPresetColor("#FFFFFF");
+                GUILayout.EndHorizontal();
+                GUILayout.BeginHorizontal();
                 _colorHexInput = DrawLargeTextField(_colorHexInput ?? "#FFFFFF");
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("Apply Color", _buttonStyle))
-                {
-                    ApplySelectedColorFromHex();
-                }
-                if (GUILayout.Button("White", _buttonStyle)) { ApplyPresetColor("#FFFFFF"); }
-                if (GUILayout.Button("Red", _buttonStyle)) { ApplyPresetColor("#FF4040"); }
-                if (GUILayout.Button("Green", _buttonStyle)) { ApplyPresetColor("#40FF40"); }
+                if (GUILayout.Button(T("button.applyColor"), _buttonStyle)) ApplySelectedColorFromHex();
                 GUILayout.EndHorizontal();
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("Blue", _buttonStyle)) { ApplyPresetColor("#4FA3FF"); }
-                if (GUILayout.Button("Yellow", _buttonStyle)) { ApplyPresetColor("#FFD54A"); }
-                if (GUILayout.Button("Cyan", _buttonStyle)) { ApplyPresetColor("#40FFFF"); }
-                GUILayout.EndHorizontal();
+                if (_colorPickerVisible) DrawColorWheel(false);
 
-                if (GUILayout.Button("Slice Window", _buttonStyle))
+                if (GUILayout.Button(T("button.sliceWindow"), _buttonStyle))
                 {
                     _isSliceVisible = !_isSliceVisible;
                 }
@@ -352,18 +634,78 @@ namespace Stencil
 
             if (GUILayout.Button(T("button.close"), _buttonStyle))
             {
-                _state.Hide();
-                _isPickerVisible = false;
-                _isSliceVisible = false;
-                if (_appButton != null)
-                {
-                    _appButton.SetFalse(false);
-                }
+                HideMainPanel();
             }
 
             GUILayout.EndScrollView();
             GUILayout.EndVertical();
             GUI.DragWindow();
+        }
+
+        private void DrawSettingsWindow(int id)
+        {
+            EnsureStyles();
+            GUILayout.BeginVertical();
+            GUILayout.Label(T("settings.interface"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(T("settings.uiScale"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("-", _buttonStyle, GUILayout.Width(36f)))
+            {
+                SetUiScale(_uiScale - 0.1f);
+            }
+            GUILayout.Label(_uiScale.ToString("0.00", CultureInfo.InvariantCulture), _labelStyle);
+            if (GUILayout.Button("+", _buttonStyle, GUILayout.Width(36f)))
+            {
+                SetUiScale(_uiScale + 0.1f);
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(6f);
+            GUILayout.Label(T("settings.gizmo"), _labelStyle);
+            DrawSettingsToggleRow(T("settings.showGizmo"), _isGizmoVisible, ToggleGizmoVisibility, 130f);
+            DrawSettingsToggleRow(T("settings.flipWinding"), _runtime != null && _runtime.WindingFlipped, ToggleWinding, 130f);
+
+            GUILayout.Space(6f);
+            GUILayout.Label(T("settings.shortcuts"), _labelStyle);
+            DrawHotkeyRecordRow(T("settings.mainPanel"), _togglePanelKey, HotkeyBindingTarget.TogglePanel, 130f);
+            DrawHotkeyRecordRow(T("settings.transformGizmo"), _toggleGizmoKey, HotkeyBindingTarget.ToggleGizmo, 130f);
+
+            GUILayout.Space(6f);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(T("button.resetDefaults"), _buttonStyle, GUILayout.ExpandWidth(true)))
+            {
+                ResetEditorSettings();
+            }
+            if (GUILayout.Button(T("button.close"), _buttonStyle, GUILayout.ExpandWidth(true)))
+            {
+                _isSettingsVisible = false;
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.EndVertical();
+            GUI.DragWindow();
+        }
+
+        private void DrawSettingsToggleRow(string label, bool enabled, Action onClick, float buttonWidth)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label, _labelStyle);
+            if (GUILayout.Button(enabled ? "On" : "Off", _buttonStyle, GUILayout.Width(buttonWidth)))
+            {
+                onClick();
+                SaveEditorSettings();
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void ToggleWinding()
+        {
+            if (_runtime != null)
+            {
+                _runtime.SetWindingFlipped(!_runtime.WindingFlipped);
+            }
         }
 
         private void DrawPickerWindow(int id)
@@ -434,27 +776,59 @@ namespace Stencil
 
             EnsureSelectedInputs(selected);
 
-            GUILayout.Label("Mode", _labelStyle);
+            GUILayout.Label(T("slice.mode"), _labelStyle);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("All", _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.All); }
-            if (GUILayout.Button("Half", _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.OneSide); }
-            if (GUILayout.Button("Between", _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.Between); }
+            if (GUILayout.Button(T("slice.off"), _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.All); }
+            if (GUILayout.Button(T("slice.half"), _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.OneSide); }
+            if (GUILayout.Button(T("slice.dual"), _buttonStyle)) { _controller.SetSelectedSliceMode(ReferenceSliceMode.Between); }
             GUILayout.EndHorizontal();
 
+            GUILayout.Label(selected.SliceMode == ReferenceSliceMode.Between ? T("slice.keepRegion") : T("slice.keepSide"), _labelStyle);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Keep + (Inside)", _buttonStyle)) { _controller.SetSelectedSliceSide(ReferenceSliceSide.Positive); }
-            if (GUILayout.Button("Keep - (Outside)", _buttonStyle)) { _controller.SetSelectedSliceSide(ReferenceSliceSide.Negative); }
+            var positiveCaption = selected.SliceMode == ReferenceSliceMode.Between ? T("slice.between") : T("slice.arrowSide");
+            var negativeCaption = selected.SliceMode == ReferenceSliceMode.Between ? T("slice.outside") : T("slice.oppositeSide");
+            if (GUILayout.Button(positiveCaption, _buttonStyle)) { _controller.SetSelectedSliceSide(ReferenceSliceSide.Positive); }
+            if (GUILayout.Button(negativeCaption, _buttonStyle)) { _controller.SetSelectedSliceSide(ReferenceSliceSide.Negative); }
             GUILayout.EndHorizontal();
 
             GUILayout.Space(6f);
-            GUILayout.Label("Position step: 1", _labelStyle);
-            GUILayout.Label("Rotation step: 15", _labelStyle);
+            GUILayout.Label(T("slice.editPlane"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button((_slicePlaneASelected ? "> " : "") + T("slice.planeA"), _buttonStyle)) { _slicePlaneASelected = true; }
+            GUI.enabled = selected.SliceMode == ReferenceSliceMode.Between;
+            if (GUILayout.Button((!_slicePlaneASelected ? "> " : "") + T("slice.planeB"), _buttonStyle)) { _slicePlaneASelected = false; }
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label(T("slice.orientation"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Front", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(0f, 0f, 0f)); }
+            if (GUILayout.Button("Back", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(0f, 180f, 0f)); }
+            if (GUILayout.Button("Left", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(0f, -90f, 0f)); }
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Right", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(0f, 90f, 0f)); }
+            if (GUILayout.Button("Top", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(-90f, 0f, 0f)); }
+            if (GUILayout.Button("Bottom", _buttonStyle)) { SetActiveSlicePlaneRotation(new Float3(90f, 0f, 0f)); }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Label(T("slice.offset"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("-", _buttonStyle)) { NudgeActiveSlicePlaneNormal(-SlicePositionStep); }
+            if (GUILayout.Button(T("slice.center"), _buttonStyle)) { CenterActiveSlicePlane(); }
+            if (GUILayout.Button("+", _buttonStyle)) { NudgeActiveSlicePlaneNormal(SlicePositionStep); }
+            GUILayout.EndHorizontal();
+            GUILayout.Label(T("slice.sceneHint"), _labelStyle);
 
             GUILayout.Space(6f);
-            DrawSinglePlaneControls("Plane A", true, ref _sliceApx, ref _sliceApy, ref _sliceApz, ref _sliceArx, ref _sliceAry, ref _sliceArz);
-
-            GUILayout.Space(8f);
-            DrawSinglePlaneControls("Plane B", false, ref _sliceBpx, ref _sliceBpy, ref _sliceBpz, ref _sliceBrx, ref _sliceBry, ref _sliceBrz);
+            if (GUILayout.Button(_sliceAdvancedVisible ? T("button.hideAdvanced") : T("button.showAdvanced"), _buttonStyle))
+            {
+                _sliceAdvancedVisible = !_sliceAdvancedVisible;
+            }
+            if (_sliceAdvancedVisible)
+            {
+                DrawSliceAdvancedControls(selected);
+            }
 
             GUILayout.EndScrollView();
 
@@ -505,10 +879,93 @@ namespace Stencil
             if (GUILayout.Button("Bottom", _buttonStyle)) { SetPlaneRotation(planeA, ref px, ref py, ref pz, ref rx, ref ry, ref rz, new Float3(90f, 0f, 0f)); }
             GUILayout.EndHorizontal();
 
-            if (GUILayout.Button("Apply " + title, _buttonStyle))
+            if (GUILayout.Button(T("slice.applyPlane", title), _buttonStyle))
             {
                 ApplyPlane(planeA, px, py, pz, rx, ry, rz);
             }
+        }
+
+        private void SetActiveSlicePlaneRotation(Float3 rotation)
+        {
+            var selected = _controller.GetSelectedModelOrNull();
+            if (selected == null) return;
+            if (_slicePlaneASelected)
+            {
+                _controller.SetSelectedSlicePlane1(selected.SlicePlane1Position, rotation);
+            }
+            else
+            {
+                _controller.SetSelectedSlicePlane2(selected.SlicePlane2Position, rotation);
+            }
+            RefreshSliceInputs(selected);
+        }
+
+        private void NudgeActiveSlicePlaneNormal(float distance)
+        {
+            var selected = _controller.GetSelectedModelOrNull();
+            if (selected == null) return;
+            var position = _slicePlaneASelected ? selected.SlicePlane1Position : selected.SlicePlane2Position;
+            var rotation = _slicePlaneASelected ? selected.SlicePlane1RotationEuler : selected.SlicePlane2RotationEuler;
+            var normal = Quaternion.Euler(rotation.X, rotation.Y, rotation.Z) * Vector3.right;
+            var moved = new Float3(position.X + normal.x * distance, position.Y + normal.y * distance, position.Z + normal.z * distance);
+            if (_slicePlaneASelected) _controller.SetSelectedSlicePlane1(moved, rotation);
+            else _controller.SetSelectedSlicePlane2(moved, rotation);
+            RefreshSliceInputs(selected);
+        }
+
+        private void CenterActiveSlicePlane()
+        {
+            var selected = _controller.GetSelectedModelOrNull();
+            if (selected == null) return;
+            var rotation = _slicePlaneASelected ? selected.SlicePlane1RotationEuler : selected.SlicePlane2RotationEuler;
+            if (_slicePlaneASelected) _controller.SetSelectedSlicePlane1(Float3.Zero, rotation);
+            else _controller.SetSelectedSlicePlane2(Float3.Zero, rotation);
+            RefreshSliceInputs(selected);
+        }
+
+        private void DrawSliceAdvancedControls(ReferenceModel selected)
+        {
+            GUILayout.Space(4f);
+            if (_slicePlaneASelected)
+            {
+                DrawSinglePlaneControls(T("slice.planeAName"), true, ref _sliceApx, ref _sliceApy, ref _sliceApz, ref _sliceArx, ref _sliceAry, ref _sliceArz);
+            }
+            else
+            {
+                DrawSinglePlaneControls(T("slice.planeBName"), false, ref _sliceBpx, ref _sliceBpy, ref _sliceBpz, ref _sliceBrx, ref _sliceBry, ref _sliceBrz);
+            }
+
+            GUILayout.Label(T("slice.cutEdge"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(T("button.colorPicker"), _buttonStyle)) _sliceColorPickerVisible = !_sliceColorPickerVisible;
+            if (GUILayout.Button(T("color.orange"), _buttonStyle)) ApplyPresetSliceLineColor("#FF6B14");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            _sliceLineColorHexInput = DrawLargeTextField(_sliceLineColorHexInput ?? "#FF6B14");
+            if (GUILayout.Button(T("button.applyColor"), _buttonStyle)) ApplySelectedSliceLineColorFromHex();
+            GUILayout.EndHorizontal();
+            if (_sliceColorPickerVisible) DrawColorWheel(true);
+            GUILayout.BeginHorizontal();
+            _sliceLineWidthInput = DrawLargeTextField(_sliceLineWidthInput ?? "1");
+            if (GUILayout.Button(T("slice.applyWidth"), _buttonStyle)) TryApplySelectedSliceLineWidthFromInput(true);
+            GUILayout.EndHorizontal();
+        }
+
+        private void RefreshSliceInputs(ReferenceModel selected)
+        {
+            if (selected == null) return;
+            _sliceApx = selected.SlicePlane1Position.X.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceApy = selected.SlicePlane1Position.Y.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceApz = selected.SlicePlane1Position.Z.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceArx = selected.SlicePlane1RotationEuler.X.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceAry = selected.SlicePlane1RotationEuler.Y.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceArz = selected.SlicePlane1RotationEuler.Z.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBpx = selected.SlicePlane2Position.X.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBpy = selected.SlicePlane2Position.Y.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBpz = selected.SlicePlane2Position.Z.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBrx = selected.SlicePlane2RotationEuler.X.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBry = selected.SlicePlane2RotationEuler.Y.ToString("0.###", CultureInfo.InvariantCulture);
+            _sliceBrz = selected.SlicePlane2RotationEuler.Z.ToString("0.###", CultureInfo.InvariantCulture);
         }
 
         private void ApplyHalfCutPreset(string preset)
@@ -617,20 +1074,132 @@ namespace Stencil
             _sliceBrx = selected.SlicePlane2RotationEuler.X.ToString("0.###", CultureInfo.InvariantCulture);
             _sliceBry = selected.SlicePlane2RotationEuler.Y.ToString("0.###", CultureInfo.InvariantCulture);
             _sliceBrz = selected.SlicePlane2RotationEuler.Z.ToString("0.###", CultureInfo.InvariantCulture);
+
+            _sliceLineColorHexInput = ToHexColor(selected.SliceOutlineColor);
+            _sliceLineWidthInput = selected.SliceOutlineWidth.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        private void ApplyPresetSliceLineColor(string hex)
+        {
+            _sliceLineColorHexInput = hex;
+            TryApplySelectedSliceLineColorFromHex(true);
+        }
+
+        private void ApplySelectedSliceLineColorFromHex()
+        {
+            TryApplySelectedSliceLineColorFromHex(true);
+        }
+
+        private void TryApplySelectedSliceLineColorFromHex(bool showInvalidStatus)
+        {
+            Float4 color;
+            if (!TryParseHexColor(_sliceLineColorHexInput, out color))
+            {
+                if (showInvalidStatus)
+                {
+                    _state.SetStatus(T("status.invalidColor"));
+                }
+                return;
+            }
+
+            _controller.SetSelectedSliceOutlineColor(color);
+            _sliceLineColorHexInput = ToHexColor(color);
+        }
+
+        private void TryApplySelectedSliceLineWidthFromInput(bool showInvalidStatus)
+        {
+            float width;
+            if (!float.TryParse(_sliceLineWidthInput, NumberStyles.Float, CultureInfo.InvariantCulture, out width) || width < 0f)
+            {
+                if (showInvalidStatus)
+                {
+                    _state.SetStatus("Invalid line width.");
+                }
+                return;
+            }
+
+            _controller.SetSelectedSliceOutlineWidth(width);
         }
 
         private void ApplyPresetColor(string hex)
         {
             _colorHexInput = hex;
-            ApplySelectedColorFromHex();
+            TryApplySelectedColorFromHex(true);
+        }
+
+        private void DrawColorWheel(bool sliceOutline)
+        {
+            const float size = 150f;
+            EnsureColorWheelTexture();
+            GUILayout.BeginHorizontal();
+            GUILayout.FlexibleSpace();
+            var rect = GUILayoutUtility.GetRect(size, size, GUILayout.Width(size), GUILayout.Height(size));
+            GUI.DrawTexture(rect, _colorWheelTexture, ScaleMode.StretchToFill, true);
+            GUILayout.FlexibleSpace();
+            GUILayout.EndHorizontal();
+
+            var current = Event.current;
+            if (current.type != EventType.MouseDown || current.button != 0 || !rect.Contains(current.mousePosition)) return;
+            var normalized = new Vector2(
+                (current.mousePosition.x - rect.center.x) / (size * 0.5f),
+                (rect.center.y - current.mousePosition.y) / (size * 0.5f));
+            var saturation = normalized.magnitude;
+            if (saturation > 1f) return;
+            var hue = Mathf.Repeat(Mathf.Atan2(normalized.y, normalized.x) / (Mathf.PI * 2f), 1f);
+            var picked = Color.HSVToRGB(hue, saturation, 1f);
+            var value = new Float4(picked.r, picked.g, picked.b, 1f);
+            if (sliceOutline)
+            {
+                _controller.SetSelectedSliceOutlineColor(value);
+                _sliceLineColorHexInput = ColorUtility.ToHtmlStringRGB(picked).Insert(0, "#");
+            }
+            else
+            {
+                _controller.SetSelectedTintColor(value);
+                _colorHexInput = ColorUtility.ToHtmlStringRGB(picked).Insert(0, "#");
+            }
+            current.Use();
+        }
+
+        private void EnsureColorWheelTexture()
+        {
+            if (_colorWheelTexture != null) return;
+            const int size = 128;
+            _colorWheelTexture = new Texture2D(size, size, TextureFormat.ARGB32, false);
+            _colorWheelTexture.name = "Stencil-ColorWheel";
+            _colorWheelTexture.wrapMode = TextureWrapMode.Clamp;
+            var pixels = new Color[size * size];
+            var center = (size - 1) * 0.5f;
+            for (var y = 0; y < size; y++)
+            {
+                for (var x = 0; x < size; x++)
+                {
+                    var nx = (x - center) / center;
+                    var ny = (y - center) / center;
+                    var saturation = Mathf.Sqrt(nx * nx + ny * ny);
+                    pixels[y * size + x] = saturation <= 1f
+                        ? Color.HSVToRGB(Mathf.Repeat(Mathf.Atan2(ny, nx) / (Mathf.PI * 2f), 1f), saturation, 1f)
+                        : Color.clear;
+                }
+            }
+            _colorWheelTexture.SetPixels(pixels);
+            _colorWheelTexture.Apply(false, true);
         }
 
         private void ApplySelectedColorFromHex()
         {
+            TryApplySelectedColorFromHex(true);
+        }
+
+        private void TryApplySelectedColorFromHex(bool showInvalidStatus)
+        {
             Float4 color;
             if (!TryParseHexColor(_colorHexInput, out color))
             {
-                _state.SetStatus(T("status.invalidColor"));
+                if (showInvalidStatus)
+                {
+                    _state.SetStatus(T("status.invalidColor"));
+                }
                 return;
             }
 
@@ -792,6 +1361,35 @@ namespace Stencil
             _controller.RotateSelected(euler);
         }
 
+        private void SetUiScale(float scale, bool saveSettings = true)
+        {
+            _uiScale = Mathf.Clamp(scale, 0.5f, 2f);
+            _uiScaleInput = _uiScale.ToString("0.00", CultureInfo.InvariantCulture);
+            _stylesDirty = true;
+            if (saveSettings)
+            {
+                SaveEditorSettings();
+            }
+        }
+
+        private void ResetEditorSettings()
+        {
+            _hotkeyRecordingTarget = HotkeyBindingTarget.None;
+            _togglePanelKey = KeyCode.F5;
+            _toggleGizmoKey = KeyCode.F6;
+            _isGizmoVisible = true;
+
+            if (_runtime != null)
+            {
+                _runtime.SetGizmoVisible(true);
+                _runtime.SetWindingFlipped(false);
+            }
+
+            SetUiScale(0.7f, false);
+            SaveEditorSettings();
+            _state.SetStatus("Settings restored to defaults.");
+        }
+
         private void NudgePlane(bool planeA, ref string px, ref string py, ref string pz, ref string rx, ref string ry, ref string rz, float dx, float dy, float dz, float drx, float dry, float drz)
         {
             var p = ParseVector3(px, py, pz);
@@ -866,24 +1464,29 @@ namespace Stencil
 
         private void EnsureStyles()
         {
-            if (_windowStyle != null)
+            if (_windowStyle != null && !_stylesDirty)
             {
                 return;
             }
 
+            _stylesDirty = false;
+            var baseFontSize = Math.Max(12, GUI.skin.label.fontSize);
+            var scaledFontSize = Math.Max(10, (int)(baseFontSize * 2 * _uiScale));
+            var scaledButtonHeight = Math.Max(20f, 42f * _uiScale);
+
             _labelStyle = new GUIStyle(GUI.skin.label);
-            _labelStyle.fontSize = Math.Max(24, GUI.skin.label.fontSize * 2);
+            _labelStyle.fontSize = scaledFontSize;
 
             _windowStyle = new GUIStyle(GUI.skin.window);
-            _windowStyle.fontSize = _labelStyle.fontSize;
+            _windowStyle.fontSize = scaledFontSize;
 
             _buttonStyle = new GUIStyle(GUI.skin.button);
-            _buttonStyle.fontSize = Math.Max(24, GUI.skin.button.fontSize * 2);
-            _buttonStyle.fixedHeight = 42f;
+            _buttonStyle.fontSize = scaledFontSize;
+            _buttonStyle.fixedHeight = scaledButtonHeight;
 
             _textFieldStyle = new GUIStyle(GUI.skin.textField);
-            _textFieldStyle.fontSize = _buttonStyle.fontSize;
-            _textFieldStyle.fixedHeight = _buttonStyle.fixedHeight;
+            _textFieldStyle.fontSize = scaledFontSize;
+            _textFieldStyle.fixedHeight = scaledButtonHeight;
         }
 
         private void RefreshPickerFiles()
@@ -913,16 +1516,18 @@ namespace Stencil
             }
         }
 
-        private void UpdatePanelInputLockFromGui()
+        private void UpdateEditorInputLock()
         {
-            var shouldLock = false;
+            var shouldLock = _runtime != null && _runtime.ShouldLockEditorInput;
             if (_state.IsVisible && Event.current != null)
             {
                 var point = Event.current.mousePosition;
                 shouldLock = _windowRect.Contains(point) ||
                              (_isPickerVisible && _pickerRect.Contains(point)) ||
                              (_isSliceVisible && _sliceRect.Contains(point)) ||
-                             GUIUtility.hotControl != 0;
+                             (_isSettingsVisible && _settingsRect.Contains(point)) ||
+                             GUIUtility.hotControl != 0 ||
+                             shouldLock;
             }
 
             if (shouldLock)
@@ -932,6 +1537,194 @@ namespace Stencil
             else
             {
                 RemovePanelInputLock();
+            }
+        }
+
+        private void DrawHotkeyRecordRow(string label, KeyCode currentValue, HotkeyBindingTarget target, float buttonWidth)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label, _labelStyle);
+            if (_hotkeyRecordingTarget == target)
+            {
+                if (GUILayout.Button("Press a key...", _buttonStyle, GUILayout.Width(buttonWidth)))
+                {
+                    _hotkeyRecordingTarget = HotkeyBindingTarget.None;
+                }
+            }
+            else
+            {
+                if (GUILayout.Button(currentValue.ToString(), _buttonStyle, GUILayout.Width(buttonWidth)))
+                {
+                    _hotkeyRecordingTarget = target;
+                }
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        private void ProcessHotkeyRecording()
+        {
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.None || Event.current == null)
+            {
+                return;
+            }
+
+            if (Event.current.type != EventType.KeyDown)
+            {
+                return;
+            }
+
+            if (Event.current.keyCode == KeyCode.Escape)
+            {
+                _hotkeyRecordingTarget = HotkeyBindingTarget.None;
+                Event.current.Use();
+                return;
+            }
+
+            if (Event.current.keyCode == KeyCode.None)
+            {
+                return;
+            }
+
+            ApplyRecordedHotkey(Event.current.keyCode);
+            _hotkeyRecordingTarget = HotkeyBindingTarget.None;
+            Event.current.Use();
+        }
+
+        private void ApplyRecordedHotkey(KeyCode keyCode)
+        {
+            if (keyCode == KeyCode.None)
+            {
+                return;
+            }
+
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.TogglePanel)
+            {
+                _togglePanelKey = keyCode;
+                SaveEditorSettings();
+                return;
+            }
+
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.ToggleGizmo)
+            {
+                _toggleGizmoKey = keyCode;
+                SaveEditorSettings();
+            }
+        }
+
+        private static bool TryParseKeyCode(string input, out KeyCode keyCode)
+        {
+            keyCode = KeyCode.None;
+            if (string.IsNullOrWhiteSpace(input))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(input.Trim(), true, out keyCode) && keyCode != KeyCode.None;
+        }
+
+        private void SetAppButtonState(bool on)
+        {
+            if (_appButton == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var method = _appButton.GetType().GetMethod(on ? "SetTrue" : "SetFalse", new[] { typeof(bool) });
+                if (method != null)
+                {
+                    method.Invoke(_appButton, new object[] { on });
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not sync launcher button state. " + ex.Message);
+            }
+        }
+
+        private string GetEditorSettingsPath()
+        {
+            return Path.Combine(ModAssets.GetPluginDataFolderPath(), EditorSettingsFileName);
+        }
+
+        private void LoadEditorSettings()
+        {
+            try
+            {
+                var path = GetEditorSettingsPath();
+                if (!File.Exists(path))
+                {
+                    return;
+                }
+
+                var root = ConfigNode.Load(path);
+                if (root == null)
+                {
+                    return;
+                }
+
+                var panelKey = root.GetValue("togglePanelKey");
+                var gizmoKey = root.GetValue("toggleGizmoKey");
+                var gizmoVisible = root.GetValue("gizmoVisible");
+                var windingFlipped = root.GetValue("windingFlipped");
+                var uiScale = root.GetValue("uiScale");
+
+                if (!string.IsNullOrWhiteSpace(panelKey) && TryParseKeyCode(panelKey, out var panelKeyCode))
+                {
+                    _togglePanelKey = panelKeyCode;
+                }
+
+                if (!string.IsNullOrWhiteSpace(gizmoKey) && TryParseKeyCode(gizmoKey, out var gizmoKeyCode))
+                {
+                    _toggleGizmoKey = gizmoKeyCode;
+                }
+
+                bool visible;
+                if (bool.TryParse(gizmoVisible, out visible))
+                {
+                    _isGizmoVisible = visible;
+                }
+
+                bool flipped;
+                if (bool.TryParse(windingFlipped, out flipped) && _runtime != null)
+                {
+                    _runtime.SetWindingFlipped(flipped);
+                }
+
+                float savedScale;
+                if (float.TryParse(uiScale, NumberStyles.Float, CultureInfo.InvariantCulture, out savedScale))
+                {
+                    SetUiScale(savedScale);
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not load editor settings. " + ex.Message);
+            }
+        }
+
+        private void SaveEditorSettings()
+        {
+            try
+            {
+                var folder = Path.GetDirectoryName(GetEditorSettingsPath());
+                if (!Directory.Exists(folder))
+                {
+                    Directory.CreateDirectory(folder);
+                }
+
+                var root = new ConfigNode("STENCIL_EDITOR_SETTINGS");
+                root.AddValue("togglePanelKey", _togglePanelKey.ToString());
+                root.AddValue("toggleGizmoKey", _toggleGizmoKey.ToString());
+                root.AddValue("gizmoVisible", _isGizmoVisible.ToString());
+                root.AddValue("windingFlipped", (_runtime != null && _runtime.WindingFlipped).ToString());
+                root.AddValue("uiScale", _uiScale.ToString("0.00", CultureInfo.InvariantCulture));
+                root.Save(GetEditorSettingsPath());
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not save editor settings. " + ex.Message);
             }
         }
 

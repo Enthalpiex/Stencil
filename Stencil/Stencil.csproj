@@ -64,6 +64,10 @@
       <HintPath>$(KspManagedDir)\UnityEngine.IMGUIModule.dll</HintPath>
       <Private>False</Private>
     </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(KspManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
     <Reference Include="UnityEngine.AnimationModule">
       <HintPath>$(KspManagedDir)\UnityEngine.AnimationModule.dll</HintPath>
       <Private>False</Private>
@@ -78,7 +82,7 @@
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <PropertyGroup>
-    <DistRoot>$(SolutionDir)dist\GameData\Stencil</DistRoot>
+    <DistRoot>$(MSBuildProjectDirectory)\..\dist\GameData\Stencil</DistRoot>
     <DistPlugins>$(DistRoot)\Plugins</DistPlugins>
     <DistResources>$(DistRoot)\Resources</DistResources>
   </PropertyGroup>
@@ -87,7 +91,10 @@
     <MakeDir Directories="$(DistResources)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DistPlugins)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(TargetDir)$(AssemblyName).pdb" DestinationFolder="$(DistPlugins)" SkipUnchangedFiles="true" Condition="'$(Configuration)' == 'Debug' and Exists('$(TargetDir)$(AssemblyName).pdb')" />
-    <Copy SourceFiles="$(SolutionDir)GameData\Stencil\version.json" DestinationFolder="$(DistRoot)" SkipUnchangedFiles="true" Condition="Exists('$(SolutionDir)GameData\Stencil\version.json')" />
-    <Copy SourceFiles="$(SolutionDir)GameData\Stencil\Resources\Stencil.png" DestinationFolder="$(DistResources)" SkipUnchangedFiles="true" Condition="Exists('$(SolutionDir)GameData\Stencil\Resources\Stencil.png')" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\..\GameData\Stencil\version.json" DestinationFolder="$(DistRoot)" SkipUnchangedFiles="true" Condition="Exists('$(MSBuildProjectDirectory)\..\GameData\Stencil\version.json')" />
+    <ItemGroup>
+      <StencilResource Include="$(MSBuildProjectDirectory)\..\GameData\Stencil\Resources\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(StencilResource)" DestinationFolder="$(DistResources)" SkipUnchangedFiles="true" Condition="'@(StencilResource)' != ''" />
   </Target>
 </Project>
