@@ -169,19 +169,8 @@ namespace Stencil
             return string.Format(CultureInfo.CurrentCulture, text, args);
         }
 
-        private static Dictionary<string, string> CurrentMap()
+        private static readonly Lazy<bool> IsChineseLanguageCached = new Lazy<bool>(() =>
         {
-            if (IsChineseLanguage())
-            {
-                return Chinese;
-            }
-
-            return English;
-        }
-
-        private static bool IsChineseLanguage()
-        {
-            // Only use KSP game localization.
             try
             {
                 var localizerType = Type.GetType("KSP.Localization.Localizer, Assembly-CSharp") ??
@@ -208,6 +197,16 @@ namespace Stencil
             }
 
             return false;
+        });
+
+        private static Dictionary<string, string> CurrentMap()
+        {
+            if (IsChineseLanguageCached.Value)
+            {
+                return Chinese;
+            }
+
+            return English;
         }
     }
 }

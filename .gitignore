@@ -34,7 +34,7 @@ RELEASE/
 *.webp
 *.bmp
 *.ico
-!GameData/Stencil/Resources/Stencil.png
+!GameData/Stencil/Resources/
 
 # Debug logging
 Stencil/debug.txt
@@ -60,6 +60,13 @@ local.settings.json
 *.bak
 *.swp
 *~
+
+# Reference
+reference/
+images/
+*.mimocode
+mimo.exe
+*.md
 
 # Keep the GameData structure
 !GameData/

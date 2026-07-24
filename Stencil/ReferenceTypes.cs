@@ -51,6 +51,18 @@ namespace Stencil
         }
     }
 
+    public struct Float2
+    {
+        public readonly float X;
+        public readonly float Y;
+
+        public Float2(float x, float y)
+        {
+            X = x;
+            Y = y;
+        }
+    }
+
     public struct Float3
     {
         public readonly float X;
@@ -72,6 +84,32 @@ namespace Stencil
         public static Float3 Zero
         {
             get { return new Float3(0f, 0f, 0f); }
+        }
+    }
+
+    public sealed class ReferenceMaterialDefinition
+    {
+        public string Name { get; private set; }
+        public Float3 DiffuseColor { get; private set; }
+        public string DiffuseTexturePath { get; private set; }
+
+        public ReferenceMaterialDefinition(string name, Float3 diffuseColor, string diffuseTexturePath)
+        {
+            Name = name ?? string.Empty;
+            DiffuseColor = diffuseColor;
+            DiffuseTexturePath = diffuseTexturePath;
+        }
+    }
+
+    public sealed class ReferenceSubmeshData
+    {
+        public string MaterialName { get; private set; }
+        public int[] Triangles { get; private set; }
+
+        public ReferenceSubmeshData(string materialName, int[] triangles)
+        {
+            MaterialName = materialName ?? string.Empty;
+            Triangles = triangles ?? new int[0];
         }
     }
 

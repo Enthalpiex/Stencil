@@ -1891,6 +1891,9 @@ namespace Stencil
             {
                 RemoveVisual(ids[i]);
             }
+
+            _unity.HideSelectionGizmo();
+            _unity.ClearDeferredNormalMeshes();
         }
 
         private void OnModelAdded(ReferenceModel model)
@@ -2573,6 +2576,34 @@ namespace Stencil
         private readonly Type _unityObjectType;
         private readonly Type _indexFormatType;
         private readonly Type _meshTopologyType;
+
+        // Cached reflection members (P0: eliminate per-frame GC pressure)
+        private readonly MethodInfo _gameObjectGetComponent;
+        private readonly MethodInfo _gameObjectAddComponent;
+        private readonly PropertyInfo _gameObjectTransform;
+
+        private readonly PropertyInfo _meshFilterSharedMesh;
+        private readonly PropertyInfo _meshRendererMaterial;
+        private readonly PropertyInfo _meshRendererSortingOrder;
+
+        private readonly PropertyInfo _meshVertices;
+        private readonly PropertyInfo _meshTriangles;
+        private readonly MethodInfo _meshRecalculateNormals;
+        private readonly MethodInfo _meshRecalculateBounds;
+        private readonly MethodInfo _meshClear;
+        private readonly PropertyInfo _meshIndexFormat;
+
+        private readonly MethodInfo _shaderFind;
+        private readonly PropertyInfo _materialShader;
+        private readonly PropertyInfo _materialColor;
+        private readonly MethodInfo _materialSetInt;
+        private readonly MethodInfo _materialSetFloat;
+        private readonly PropertyInfo _materialRenderQueue;
+
+        // Cached zero and one Vector3 instances (avoid per-frame Activator.CreateInstance)
+        private object _cachedZeroVector3;
+        private object _cachedOneVector3;
+
         private readonly Dictionary<Guid, SliceCacheEntry> _sliceCache = new Dictionary<Guid, SliceCacheEntry>();
         private readonly Dictionary<Guid, object> _sliceOutlineObjects = new Dictionary<Guid, object>();
         private readonly Dictionary<Guid, SliceInputMeshCacheEntry> _sliceInputMeshCache = new Dictionary<Guid, SliceInputMeshCacheEntry>();
@@ -2600,6 +2631,66 @@ namespace Stencil
             _unityObjectType = ResolveUnityType("UnityEngine.Object");
             _indexFormatType = ResolveUnityType("UnityEngine.Rendering.IndexFormat");
             _meshTopologyType = ResolveUnityType("UnityEngine.MeshTopology");
+
+            // Cache reflection members once (P0 fix: eliminate per-frame GC pressure)
+            _gameObjectGetComponent = _gameObjectType != null
+                ? _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) })
+                : null;
+            _gameObjectAddComponent = _gameObjectType != null
+                ? _gameObjectType.GetMethod("AddComponent", new[] { typeof(Type) })
+                : null;
+            _gameObjectTransform = _gameObjectType != null
+                ? _gameObjectType.GetProperty("transform")
+                : null;
+
+            _meshFilterSharedMesh = _meshFilterType != null
+                ? _meshFilterType.GetProperty("sharedMesh")
+                : null;
+            _meshRendererMaterial = _meshRendererType != null
+                ? _meshRendererType.GetProperty("material")
+                : null;
+            _meshRendererSortingOrder = _meshRendererType != null
+                ? _meshRendererType.GetProperty("sortingOrder")
+                : null;
+
+            _meshVertices = _meshType != null
+                ? _meshType.GetProperty("vertices")
+                : null;
+            _meshTriangles = _meshType != null
+                ? _meshType.GetProperty("triangles")
+                : null;
+            _meshRecalculateNormals = _meshType != null
+                ? _meshType.GetMethod("RecalculateNormals", Type.EmptyTypes)
+                : null;
+            _meshRecalculateBounds = _meshType != null
+                ? _meshType.GetMethod("RecalculateBounds", Type.EmptyTypes)
+                : null;
+            _meshClear = _meshType != null
+                ? _meshType.GetMethod("Clear", Type.EmptyTypes)
+                : null;
+            _meshIndexFormat = _meshType != null
+                ? _meshType.GetProperty("indexFormat")
+                : null;
+
+            _shaderFind = _shaderType != null
+                ? _shaderType.GetMethod("Find", new[] { typeof(string) })
+                : null;
+
+            _materialShader = _materialType != null
+                ? _materialType.GetProperty("shader")
+                : null;
+            _materialColor = _materialType != null
+                ? _materialType.GetProperty("color")
+                : null;
+            _materialSetInt = _materialType != null
+                ? _materialType.GetMethod("SetInt", new[] { typeof(string), typeof(int) })
+                : null;
+            _materialSetFloat = _materialType != null
+                ? _materialType.GetMethod("SetFloat", new[] { typeof(string), typeof(float) })
+                : null;
+            _materialRenderQueue = _materialType != null
+                ? _materialType.GetProperty("renderQueue")
+                : null;
         }
 
         private static Type ResolveUnityType(string fullName)
@@ -2629,6 +2720,32 @@ namespace Stencil
             }
         }
 
+        // Cached Vector3 instances to avoid per-frame Activator.CreateInstance (P0 fix)
+        private object GetCachedZeroVector3()
+        {
+            if (_cachedZeroVector3 == null && _vector3Type != null)
+            {
+                _cachedZeroVector3 = Activator.CreateInstance(_vector3Type, new object[] { 0f, 0f, 0f });
+            }
+            return _cachedZeroVector3;
+        }
+
+        private object GetCachedOneVector3()
+        {
+            if (_cachedOneVector3 == null && _vector3Type != null)
+            {
+                _cachedOneVector3 = Activator.CreateInstance(_vector3Type, new object[] { 1f, 1f, 1f });
+            }
+            return _cachedOneVector3;
+        }
+
+        private object CreateVector3(float x, float y, float z)
+        {
+            return _vector3Type != null
+                ? Activator.CreateInstance(_vector3Type, new object[] { x, y, z })
+                : null;
+        }
+
         public object CreateReferenceObject(string name, ReferenceMeshData mesh, float opacity)
         {
             if (!IsAvailable)
@@ -2637,27 +2754,25 @@ namespace Stencil
             }
 
             var gameObject = Activator.CreateInstance(_gameObjectType, new object[] { name });
-            var addComponent = _gameObjectType.GetMethod("AddComponent", new[] { typeof(Type) });
 
-            var meshFilter = addComponent.Invoke(gameObject, new object[] { _meshFilterType });
-            var meshRenderer = addComponent.Invoke(gameObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectAddComponent.Invoke(gameObject, new object[] { _meshFilterType });
+            var meshRenderer = _gameObjectAddComponent.Invoke(gameObject, new object[] { _meshRendererType });
 
             var unityMesh = Activator.CreateInstance(_meshType);
             ApplyMeshData(unityMesh, mesh, true);
 
-            _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, unityMesh, null);
+            _meshFilterSharedMesh.SetValue(meshFilter, unityMesh, null);
 
-            var shaderFind = _shaderType.GetMethod("Find", new[] { typeof(string) });
-            var shader = shaderFind.Invoke(null, new object[] { "Transparent/Diffuse" });
+            var shader = _shaderFind.Invoke(null, new object[] { "Transparent/Diffuse" });
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Standard" });
+                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
             }
 
             var material = Activator.CreateInstance(_materialType, new object[] { shader });
             var color = Activator.CreateInstance(_colorType, new object[] { 1f, 1f, 1f, opacity });
-            _materialType.GetProperty("color").SetValue(material, color, null);
-            _meshRendererType.GetProperty("material").SetValue(meshRenderer, material, null);
+            _materialColor.SetValue(material, color, null);
+            _meshRendererMaterial.SetValue(meshRenderer, material, null);
 
             return gameObject;
         }
@@ -2673,14 +2788,13 @@ namespace Stencil
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(gameObject, new object[] { _meshFilterType });
+            var meshFilter = _gameObjectGetComponent.Invoke(gameObject, new object[] { _meshFilterType });
             if (meshFilter == null)
             {
                 return;
             }
 
-            var meshObj = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
+            var meshObj = _meshFilterSharedMesh.GetValue(meshFilter, null);
             if (meshObj == null)
             {
                 return;
@@ -2708,13 +2822,12 @@ namespace Stencil
             }
 
             // Reflection fallback path
-            var trianglesProp = _meshType.GetProperty("triangles");
-            if (trianglesProp == null)
+            if (_meshTriangles == null)
             {
                 return;
             }
 
-            var tris = trianglesProp.GetValue(meshObj, null) as int[];
+            var tris = _meshTriangles.GetValue(meshObj, null) as int[];
             if (tris == null || tris.Length < 3)
             {
                 return;
@@ -2727,18 +2840,16 @@ namespace Stencil
                 tris[i + 2] = tmp;
             }
 
-            trianglesProp.SetValue(meshObj, tris, null);
+            _meshTriangles.SetValue(meshObj, tris, null);
 
-            var recalcNormals = _meshType.GetMethod("RecalculateNormals", Type.EmptyTypes);
-            if (recalcNormals != null)
+            if (_meshRecalculateNormals != null)
             {
-                recalcNormals.Invoke(meshObj, null);
+                _meshRecalculateNormals.Invoke(meshObj, null);
             }
 
-            var recalcBounds = _meshType.GetMethod("RecalculateBounds", Type.EmptyTypes);
-            if (recalcBounds != null)
+            if (_meshRecalculateBounds != null)
             {
-                recalcBounds.Invoke(meshObj, null);
+                _meshRecalculateBounds.Invoke(meshObj, null);
             }
         }
 
@@ -2753,21 +2864,19 @@ namespace Stencil
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var renderer = getComponent.Invoke(gameObject, new object[] { _meshRendererType });
+            var renderer = _gameObjectGetComponent.Invoke(gameObject, new object[] { _meshRendererType });
             if (renderer == null)
             {
                 return;
             }
 
-            var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+            var material = _meshRendererMaterial.GetValue(renderer, null);
             if (material == null)
             {
                 return;
             }
 
-            var setInt = _materialType.GetMethod("SetInt", new[] { typeof(string), typeof(int) });
-            if (setInt == null)
+            if (_materialSetInt == null)
             {
                 return;
             }
@@ -2775,7 +2884,7 @@ namespace Stencil
             try
             {
                 // 0 = Off (double-sided), 2 = Back (single-sided, Unity default)
-                setInt.Invoke(material, new object[] { "_Cull", doubleSided ? 0 : 2 });
+                _materialSetInt.Invoke(material, new object[] { "_Cull", doubleSided ? 0 : 2 });
             }
             catch (Exception)
             {
@@ -2785,58 +2894,65 @@ namespace Stencil
 
         public void ApplyTransform(object gameObject, ReferenceModelTransform transform)
         {
-            var transformObj = _gameObjectType.GetProperty("transform").GetValue(gameObject, null);
-            var unityPos = Activator.CreateInstance(_vector3Type, new object[]
+            if (gameObject == null || _gameObjectTransform == null || _vector3Type == null)
             {
-                transform.Position.X,
-                transform.Position.Y,
-                transform.Position.Z
-            });
-            var unityEuler = Activator.CreateInstance(_vector3Type, new object[]
+                return;
+            }
+
+            var transformObj = _gameObjectTransform.GetValue(gameObject, null);
+            if (transformObj == null)
             {
-                transform.RotationEuler.X,
-                transform.RotationEuler.Y,
-                transform.RotationEuler.Z
-            });
-            var unityScale = Activator.CreateInstance(_vector3Type, new object[]
-            {
-                transform.Scale.X,
-                transform.Scale.Y,
-                transform.Scale.Z
-            });
+                return;
+            }
 
             var transformType = transformObj.GetType();
-            transformType.GetProperty("position").SetValue(transformObj, unityPos, null);
-            transformType.GetProperty("eulerAngles").SetValue(transformObj, unityEuler, null);
-            transformType.GetProperty("localScale").SetValue(transformObj, unityScale, null);
+            var posProp = transformType.GetProperty("position");
+            var eulerProp = transformType.GetProperty("eulerAngles");
+            var scaleProp = transformType.GetProperty("localScale");
+
+            if (posProp != null)
+            {
+                posProp.SetValue(transformObj, CreateVector3(transform.Position.X, transform.Position.Y, transform.Position.Z), null);
+            }
+            if (eulerProp != null)
+            {
+                eulerProp.SetValue(transformObj, CreateVector3(transform.RotationEuler.X, transform.RotationEuler.Y, transform.RotationEuler.Z), null);
+            }
+            if (scaleProp != null)
+            {
+                scaleProp.SetValue(transformObj, CreateVector3(transform.Scale.X, transform.Scale.Y, transform.Scale.Z), null);
+            }
         }
 
         public void ApplyOpacity(object gameObject, float opacity)
         {
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var renderer = getComponent.Invoke(gameObject, new object[] { _meshRendererType });
+            if (gameObject == null || !IsAvailable)
+            {
+                return;
+            }
+
+            var renderer = _gameObjectGetComponent.Invoke(gameObject, new object[] { _meshRendererType });
             if (renderer == null)
             {
                 return;
             }
 
-            var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+            var material = _meshRendererMaterial.GetValue(renderer, null);
             if (material == null)
             {
                 return;
             }
 
-            var colorProperty = _materialType.GetProperty("color");
-            if (colorProperty == null)
+            if (_materialColor == null)
             {
                 return;
             }
 
-            var current = colorProperty.GetValue(material, null);
+            var current = _materialColor.GetValue(material, null);
             if (current == null)
             {
                 var fallbackColor = Activator.CreateInstance(_colorType, new object[] { 1f, 1f, 1f, opacity });
-                colorProperty.SetValue(material, fallbackColor, null);
+                _materialColor.SetValue(material, fallbackColor, null);
                 return;
             }
 
@@ -2846,7 +2962,7 @@ namespace Stencil
             var b = ReadColorChannel(current, colorType, "b");
 
             var updated = Activator.CreateInstance(_colorType, new object[] { r, g, b, opacity });
-            colorProperty.SetValue(material, updated, null);
+            _materialColor.SetValue(material, updated, null);
         }
 
         private static float ReadColorChannel(object colorInstance, Type colorType, string channel)
@@ -2868,21 +2984,20 @@ namespace Stencil
 
         public void ApplyVisualMode(object gameObject, ReferenceModel model)
         {
-            if (gameObject == null || model == null)
+            if (gameObject == null || model == null || !IsAvailable)
             {
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(gameObject, new object[] { _meshFilterType });
-            var renderer = getComponent.Invoke(gameObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectGetComponent.Invoke(gameObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(gameObject, new object[] { _meshRendererType });
             if (meshFilter == null || renderer == null)
             {
                 return;
             }
 
-            var mesh = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
-            var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+            var mesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
+            var material = _meshRendererMaterial.GetValue(renderer, null);
             if (mesh == null || material == null)
             {
                 return;
@@ -2986,24 +3101,26 @@ namespace Stencil
 
         private void ApplyMaterialState(object material, string shaderName, float r, float g, float b, float a)
         {
-            var shaderFind = _shaderType.GetMethod("Find", new[] { typeof(string) });
-            var shader = shaderFind.Invoke(null, new object[] { shaderName });
+            if (material == null || !IsAvailable)
+            {
+                return;
+            }
+
+            var shader = _shaderFind.Invoke(null, new object[] { shaderName });
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Standard" });
+                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
             }
 
-            var shaderProp = _materialType.GetProperty("shader");
-            if (shaderProp != null && shader != null)
+            if (_materialShader != null && shader != null)
             {
-                shaderProp.SetValue(material, shader, null);
+                _materialShader.SetValue(material, shader, null);
             }
 
-            var colorProperty = _materialType.GetProperty("color");
-            if (colorProperty != null)
+            if (_materialColor != null)
             {
                 var color = Activator.CreateInstance(_colorType, new object[] { r, g, b, a });
-                colorProperty.SetValue(material, color, null);
+                _materialColor.SetValue(material, color, null);
             }
         }
 
@@ -3018,6 +3135,12 @@ namespace Stencil
                 Destroy(outlineObject);
                 _sliceOutlineObjects.Remove(modelId);
             }
+        }
+
+        public void ClearDeferredNormalMeshes()
+        {
+            _deferredNormalMeshes.Clear();
+            _deferredNormalMeshSet.Clear();
         }
 
         public void ApplySelectionGizmo(object referenceObject, ReferenceModel model, float axisLength, int activeAxis, int hoveredAxis, int gizmoMode)
@@ -3087,6 +3210,14 @@ namespace Stencil
             var worldPosition = new Vector3(model.Transform.Position.X, model.Transform.Position.Y, model.Transform.Position.Z) + modelRotation * scaledPosition;
             var worldRotation = modelRotation * Quaternion.Euler(planeEuler.X, planeEuler.Y, planeEuler.Z);
             var worldEuler = worldRotation.eulerAngles;
+
+            var updateGeometry = Math.Abs(axisLength - _lastGizmoAxisLength) > 0.001f || activeAxis != _lastGizmoActiveAxis || hoveredAxis != _lastGizmoHoveredAxis || _lastGizmoMode != 2;
+
+            if (!updateGeometry)
+            {
+                return;
+            }
+
             ApplyGizmoRootTransform(_selectionGizmoRoot, ToFloat3(worldPosition), ToFloat3(worldEuler));
 
             var width = Mathf.Clamp(axisLength * 0.025f, 0.025f, 0.12f);
@@ -3097,11 +3228,10 @@ namespace Stencil
             var xColor = GetAxisDisplayColor(0, activeAxis, hoveredAxis, new Float4(1f, 0.45f, 0.05f, 1f));
             var yColor = GetAxisDisplayColor(1, activeAxis, hoveredAxis, new Float4(0.65f, 0.25f, 1f, 1f));
             var zColor = GetAxisDisplayColor(2, activeAxis, hoveredAxis, new Float4(0.15f, 0.85f, 1f, 1f));
-            var updateGeometry = Math.Abs(axisLength - _lastGizmoAxisLength) > 0.001f || activeAxis != _lastGizmoActiveAxis || hoveredAxis != _lastGizmoHoveredAxis || _lastGizmoMode != 2;
-            ApplyGizmoRing(_selectionGizmoAxes[0], 0, ringRadius, activeAxis == 0 || hoveredAxis == 0 ? activeWidth : width, xColor, updateGeometry);
-            ApplyGizmoRing(_selectionGizmoAxes[1], 1, ringRadius, activeAxis == 1 || hoveredAxis == 1 ? activeWidth : width, yColor, updateGeometry);
-            ApplyGizmoRing(_selectionGizmoAxes[2], 2, ringRadius, activeAxis == 2 || hoveredAxis == 2 ? activeWidth : width, zColor, updateGeometry);
-            ApplyGizmoAxis(_selectionGizmoCenter, new Float3(width * 0.5f, 0f, 0f), new Float3(normalLength, 0f, 0f), activeAxis == 3 || hoveredAxis == 3 ? activeWidth * 1.35f : width * 1.2f, planeColor, updateGeometry);
+            ApplyGizmoRing(_selectionGizmoAxes[0], 0, ringRadius, activeAxis == 0 || hoveredAxis == 0 ? activeWidth : width, xColor, true);
+            ApplyGizmoRing(_selectionGizmoAxes[1], 1, ringRadius, activeAxis == 1 || hoveredAxis == 1 ? activeWidth : width, yColor, true);
+            ApplyGizmoRing(_selectionGizmoAxes[2], 2, ringRadius, activeAxis == 2 || hoveredAxis == 2 ? activeWidth : width, zColor, true);
+            ApplyGizmoAxis(_selectionGizmoCenter, new Float3(width * 0.5f, 0f, 0f), new Float3(normalLength, 0f, 0f), activeAxis == 3 || hoveredAxis == 3 ? activeWidth * 1.35f : width * 1.2f, planeColor, true);
             var sx = Math.Abs(model.MeshBoundsSize.X * model.Transform.Scale.X);
             var sy = Math.Abs(model.MeshBoundsSize.Y * model.Transform.Scale.Y);
             var sz = Math.Abs(model.MeshBoundsSize.Z * model.Transform.Scale.Z);
@@ -3201,10 +3331,9 @@ namespace Stencil
             }
 
             var mesh = Activator.CreateInstance(_meshType);
-            _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, mesh, null);
+            _meshFilterSharedMesh.SetValue(meshFilter, mesh, null);
 
-            var shaderFind = _shaderType.GetMethod("Find", new[] { typeof(string) });
-            if (shaderFind == null)
+            if (_shaderFind == null)
             {
                 DebugLog.WriteWarning("Cannot create the selection gizmo: Shader.Find is unavailable.");
                 return null;
@@ -3212,26 +3341,26 @@ namespace Stencil
 
             // Internal-Colored exposes the render-state properties needed for a stable
             // editor overlay. Unlike particle shaders, it does not depend on particle data.
-            var shader = shaderFind.Invoke(null, new object[] { "Hidden/Internal-Colored" });
+            var shader = _shaderFind.Invoke(null, new object[] { "Hidden/Internal-Colored" });
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Unlit/Color" });
+                shader = _shaderFind.Invoke(null, new object[] { "Unlit/Color" });
             }
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Standard" });
+                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
             }
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Legacy Shaders/Diffuse" });
+                shader = _shaderFind.Invoke(null, new object[] { "Legacy Shaders/Diffuse" });
             }
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Diffuse" });
+                shader = _shaderFind.Invoke(null, new object[] { "Diffuse" });
             }
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Particles/Alpha Blended" });
+                shader = _shaderFind.Invoke(null, new object[] { "Particles/Alpha Blended" });
             }
 
             if (shader == null)
@@ -3257,7 +3386,7 @@ namespace Stencil
                 {
                     ConfigureSelectionGizmoMaterial(material, axisIndex == 3);
                 }
-                _meshRendererType.GetProperty("material").SetValue(meshRenderer, material, null);
+                _meshRendererMaterial.SetValue(meshRenderer, material, null);
                 SetRendererSortingOrder(meshRenderer, axisIndex == 4 ? 0 : (axisIndex == 3 ? 32001 : 32000));
             }
             catch (Exception ex)
@@ -3272,36 +3401,45 @@ namespace Stencil
 
         private void ApplyGizmoRootTransform(object rootObject, Float3 position, Float3 rotationEuler)
         {
-            if (rootObject == null)
+            if (rootObject == null || _gameObjectTransform == null)
             {
                 return;
             }
 
-            var transformObj = _gameObjectType.GetProperty("transform").GetValue(rootObject, null);
+            var transformObj = _gameObjectTransform.GetValue(rootObject, null);
             if (transformObj == null)
             {
                 return;
             }
 
             var transformType = transformObj.GetType();
-            var unityPos = Activator.CreateInstance(_vector3Type, new object[] { position.X, position.Y, position.Z });
-            var unityEuler = Activator.CreateInstance(_vector3Type, new object[] { rotationEuler.X, rotationEuler.Y, rotationEuler.Z });
-            var one = Activator.CreateInstance(_vector3Type, new object[] { 1f, 1f, 1f });
-            transformType.GetProperty("position").SetValue(transformObj, unityPos, null);
-            transformType.GetProperty("eulerAngles").SetValue(transformObj, unityEuler, null);
-            transformType.GetProperty("localScale").SetValue(transformObj, one, null);
+            var posProp = transformType.GetProperty("position");
+            var eulerProp = transformType.GetProperty("eulerAngles");
+            var scaleProp = transformType.GetProperty("localScale");
+
+            if (posProp != null)
+            {
+                posProp.SetValue(transformObj, CreateVector3(position.X, position.Y, position.Z), null);
+            }
+            if (eulerProp != null)
+            {
+                eulerProp.SetValue(transformObj, CreateVector3(rotationEuler.X, rotationEuler.Y, rotationEuler.Z), null);
+            }
+            if (scaleProp != null)
+            {
+                scaleProp.SetValue(transformObj, GetCachedOneVector3(), null);
+            }
         }
 
         private void ApplyGizmoAxis(object axisObject, Float3 start, Float3 end, float width, Float4 color, bool updateGeometry)
         {
-            if (axisObject == null)
+            if (axisObject == null || !IsAvailable)
             {
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(axisObject, new object[] { _meshFilterType });
-            var renderer = getComponent.Invoke(axisObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectGetComponent.Invoke(axisObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(axisObject, new object[] { _meshRendererType });
             if (meshFilter == null)
             {
                 return;
@@ -3309,18 +3447,18 @@ namespace Stencil
 
             if (renderer != null)
             {
-                var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+                var material = _meshRendererMaterial.GetValue(renderer, null);
                 ApplyMaterialColor(material, color.X, color.Y, color.Z, color.W);
                 ConfigureSelectionGizmoMaterial(material, false);
             }
 
             if (updateGeometry)
             {
-                var mesh = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
+                var mesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
                 if (mesh == null)
                 {
                     mesh = Activator.CreateInstance(_meshType);
-                    _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, mesh, null);
+                    _meshFilterSharedMesh.SetValue(meshFilter, mesh, null);
                 }
 
                 var axisMesh = BuildArrowMesh(start, end, width);
@@ -3411,14 +3549,13 @@ namespace Stencil
 
         private void ApplyGizmoRing(object ringObject, int axisIndex, float radius, float width, Float4 color, bool updateGeometry)
         {
-            if (ringObject == null)
+            if (ringObject == null || !IsAvailable)
             {
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(ringObject, new object[] { _meshFilterType });
-            var renderer = getComponent.Invoke(ringObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectGetComponent.Invoke(ringObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(ringObject, new object[] { _meshRendererType });
             if (meshFilter == null)
             {
                 return;
@@ -3426,18 +3563,18 @@ namespace Stencil
 
             if (renderer != null)
             {
-                var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+                var material = _meshRendererMaterial.GetValue(renderer, null);
                 ApplyMaterialColor(material, color.X, color.Y, color.Z, color.W);
                 ConfigureSelectionGizmoMaterial(material, false);
             }
 
             if (updateGeometry)
             {
-                var mesh = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
+                var mesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
                 if (mesh == null)
                 {
                     mesh = Activator.CreateInstance(_meshType);
-                    _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, mesh, null);
+                    _meshFilterSharedMesh.SetValue(meshFilter, mesh, null);
                 }
 
                 ApplyMeshData(mesh, BuildRingMesh(axisIndex, radius, width, 64), false);
@@ -3446,14 +3583,13 @@ namespace Stencil
 
         private void ApplyGizmoCenter(object centerObject, float size, Float4 color, bool updateGeometry)
         {
-            if (centerObject == null)
+            if (centerObject == null || !IsAvailable)
             {
                 return;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(centerObject, new object[] { _meshFilterType });
-            var renderer = getComponent.Invoke(centerObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectGetComponent.Invoke(centerObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(centerObject, new object[] { _meshRendererType });
             if (meshFilter == null)
             {
                 return;
@@ -3461,18 +3597,18 @@ namespace Stencil
 
             if (renderer != null)
             {
-                var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+                var material = _meshRendererMaterial.GetValue(renderer, null);
                 ApplyMaterialColor(material, color.X, color.Y, color.Z, color.W);
                 ConfigureSelectionGizmoMaterial(material, true);
             }
 
             if (updateGeometry)
             {
-                var mesh = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
+                var mesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
                 if (mesh == null)
                 {
                     mesh = Activator.CreateInstance(_meshType);
-                    _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, mesh, null);
+                    _meshFilterSharedMesh.SetValue(meshFilter, mesh, null);
                 }
 
                 ApplyMeshData(mesh, BuildSphereMesh(size * 0.5f, 24, 16), false);
@@ -3511,20 +3647,14 @@ namespace Stencil
 
         private void SetRendererSortingOrder(object renderer, int sortingOrder)
         {
-            if (renderer == null || _meshRendererType == null)
-            {
-                return;
-            }
-
-            var property = _meshRendererType.GetProperty("sortingOrder");
-            if (property == null || !property.CanWrite)
+            if (renderer == null || _meshRendererSortingOrder == null || !_meshRendererSortingOrder.CanWrite)
             {
                 return;
             }
 
             try
             {
-                property.SetValue(renderer, sortingOrder, null);
+                _meshRendererSortingOrder.SetValue(renderer, sortingOrder, null);
             }
             catch (Exception)
             {
@@ -3533,20 +3663,14 @@ namespace Stencil
 
         private void SetMaterialInt(object material, string propertyName, int value)
         {
-            if (material == null || _materialType == null)
-            {
-                return;
-            }
-
-            var setInt = _materialType.GetMethod("SetInt", new[] { typeof(string), typeof(int) });
-            if (setInt == null)
+            if (material == null || _materialSetInt == null)
             {
                 return;
             }
 
             try
             {
-                setInt.Invoke(material, new object[] { propertyName, value });
+                _materialSetInt.Invoke(material, new object[] { propertyName, value });
             }
             catch (Exception)
             {
@@ -3555,20 +3679,14 @@ namespace Stencil
 
         private void SetMaterialFloat(object material, string propertyName, float value)
         {
-            if (material == null || _materialType == null)
-            {
-                return;
-            }
-
-            var setFloat = _materialType.GetMethod("SetFloat", new[] { typeof(string), typeof(float) });
-            if (setFloat == null)
+            if (material == null || _materialSetFloat == null)
             {
                 return;
             }
 
             try
             {
-                setFloat.Invoke(material, new object[] { propertyName, value });
+                _materialSetFloat.Invoke(material, new object[] { propertyName, value });
             }
             catch (Exception)
             {
@@ -3577,20 +3695,14 @@ namespace Stencil
 
         private void SetMaterialRenderQueue(object material, int renderQueue)
         {
-            if (material == null || _materialType == null)
-            {
-                return;
-            }
-
-            var property = _materialType.GetProperty("renderQueue");
-            if (property == null)
+            if (material == null || _materialRenderQueue == null)
             {
                 return;
             }
 
             try
             {
-                property.SetValue(material, renderQueue, null);
+                _materialRenderQueue.SetValue(material, renderQueue, null);
             }
             catch (Exception ex)
             {
@@ -4002,13 +4114,12 @@ namespace Stencil
                 return;
             }
 
-            var indexFormatProperty = _meshType.GetProperty("indexFormat");
-            if (indexFormatProperty != null && _indexFormatType != null && mesh.Vertices.Length > 65535)
+            if (_meshIndexFormat != null && _indexFormatType != null && mesh.Vertices.Length > 65535)
             {
                 try
                 {
                     var uint32Value = Enum.Parse(_indexFormatType, "UInt32");
-                    indexFormatProperty.SetValue(unityMesh, uint32Value, null);
+                    _meshIndexFormat.SetValue(unityMesh, uint32Value, null);
                 }
                 catch (Exception ex)
                 {
@@ -4020,30 +4131,28 @@ namespace Stencil
             for (var i = 0; i < mesh.Vertices.Length; i++)
             {
                 var v = mesh.Vertices[i];
-                var unityVector = Activator.CreateInstance(_vector3Type, new object[] { v.X, v.Y, v.Z });
+                var unityVector = CreateVector3(v.X, v.Y, v.Z);
                 verticesArray.SetValue(unityVector, i);
             }
 
-            _meshType.GetProperty("vertices").SetValue(unityMesh, verticesArray, null);
-            _meshType.GetProperty("triangles").SetValue(unityMesh, mesh.Triangles, null);
+            _meshVertices.SetValue(unityMesh, verticesArray, null);
+            _meshTriangles.SetValue(unityMesh, mesh.Triangles, null);
 
-            var recalcNormals = _meshType.GetMethod("RecalculateNormals", Type.EmptyTypes);
             var shouldRecalculateNormals = !preferFastPath || mesh.Vertices.Length <= FastPathNormalLimitVertices;
-            if (recalcNormals != null && shouldRecalculateNormals)
+            if (_meshRecalculateNormals != null && shouldRecalculateNormals)
             {
-                recalcNormals.Invoke(unityMesh, null);
+                _meshRecalculateNormals.Invoke(unityMesh, null);
             }
-            else if (recalcNormals != null)
+            else if (_meshRecalculateNormals != null)
             {
                 DebugLog.Write(
                     "Mesh fast path: skipped RecalculateNormals vertices=" + mesh.Vertices.Length +
                     " triangles=" + (mesh.Triangles != null ? mesh.Triangles.Length / 3 : 0));
             }
 
-            var recalcBounds = _meshType.GetMethod("RecalculateBounds", Type.EmptyTypes);
-            if (recalcBounds != null)
+            if (_meshRecalculateBounds != null)
             {
-                recalcBounds.Invoke(unityMesh, null);
+                _meshRecalculateBounds.Invoke(unityMesh, null);
             }
         }
 
@@ -4067,9 +4176,13 @@ namespace Stencil
                 _sliceOutlineObjects[model.Id] = outlineObject;
             }
 
-            var getComponent = _gameObjectType.GetMethod("GetComponent", new[] { typeof(Type) });
-            var meshFilter = getComponent.Invoke(outlineObject, new object[] { _meshFilterType });
-            var renderer = getComponent.Invoke(outlineObject, new object[] { _meshRendererType });
+            if (!IsAvailable)
+            {
+                return;
+            }
+
+            var meshFilter = _gameObjectGetComponent.Invoke(outlineObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(outlineObject, new object[] { _meshRendererType });
             if (meshFilter == null)
             {
                 return;
@@ -4077,16 +4190,16 @@ namespace Stencil
 
             if (renderer != null)
             {
-                var material = _meshRendererType.GetProperty("material").GetValue(renderer, null);
+                var material = _meshRendererMaterial.GetValue(renderer, null);
                 ConfigureOutlineMaterialDoubleSided(material);
                 ApplyMaterialColor(material, model.SliceOutlineColor.X, model.SliceOutlineColor.Y, model.SliceOutlineColor.Z, model.SliceOutlineColor.W);
             }
 
-            var outlineMesh = _meshFilterType.GetProperty("sharedMesh").GetValue(meshFilter, null);
+            var outlineMesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
             if (outlineMesh == null)
             {
                 outlineMesh = Activator.CreateInstance(_meshType);
-                _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, outlineMesh, null);
+                _meshFilterSharedMesh.SetValue(meshFilter, outlineMesh, null);
             }
 
             if (updateGeometry)
@@ -4097,39 +4210,42 @@ namespace Stencil
 
         private object CreateSliceOutlineObject(object parentObject, Guid modelId, ReferenceModel model)
         {
-            if (parentObject == null)
+            if (parentObject == null || !IsAvailable)
             {
                 return null;
             }
 
             var outlineObject = Activator.CreateInstance(_gameObjectType, new object[] { "Stencil-SliceOutline-" + modelId });
-            var addComponent = _gameObjectType.GetMethod("AddComponent", new[] { typeof(Type) });
-            var meshFilter = addComponent.Invoke(outlineObject, new object[] { _meshFilterType });
-            var meshRenderer = addComponent.Invoke(outlineObject, new object[] { _meshRendererType });
+            var meshFilter = _gameObjectAddComponent.Invoke(outlineObject, new object[] { _meshFilterType });
+            var meshRenderer = _gameObjectAddComponent.Invoke(outlineObject, new object[] { _meshRendererType });
             if (meshFilter == null || meshRenderer == null)
             {
                 return null;
             }
 
             var outlineMesh = Activator.CreateInstance(_meshType);
-            _meshFilterType.GetProperty("sharedMesh").SetValue(meshFilter, outlineMesh, null);
+            _meshFilterSharedMesh.SetValue(meshFilter, outlineMesh, null);
 
-            var shaderFind = _shaderType.GetMethod("Find", new[] { typeof(string) });
-            var shader = shaderFind.Invoke(null, new object[] { "Unlit/Color" });
+            if (_shaderFind == null)
+            {
+                return null;
+            }
+
+            var shader = _shaderFind.Invoke(null, new object[] { "Unlit/Color" });
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Legacy Shaders/Particles/Additive" });
+                shader = _shaderFind.Invoke(null, new object[] { "Legacy Shaders/Particles/Additive" });
             }
             if (shader == null)
             {
-                shader = shaderFind.Invoke(null, new object[] { "Standard" });
+                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
             }
 
             var material = Activator.CreateInstance(_materialType, new object[] { shader });
             var color = model != null ? model.SliceOutlineColor : new Float4(1f, 0.42f, 0.08f, 1f);
             ConfigureOutlineMaterialDoubleSided(material);
             ApplyMaterialColor(material, color.X, color.Y, color.Z, color.W);
-            _meshRendererType.GetProperty("material").SetValue(meshRenderer, material, null);
+            _meshRendererMaterial.SetValue(meshRenderer, material, null);
 
             AttachChildToParent(outlineObject, parentObject);
             return outlineObject;
@@ -4137,30 +4253,41 @@ namespace Stencil
 
         private void AttachChildToParent(object childObject, object parentObject)
         {
-            if (childObject == null || parentObject == null)
+            if (childObject == null || parentObject == null || _gameObjectTransform == null)
             {
                 return;
             }
 
-            var childTransform = _gameObjectType.GetProperty("transform").GetValue(childObject, null);
-            var parentTransform = _gameObjectType.GetProperty("transform").GetValue(parentObject, null);
+            var childTransform = _gameObjectTransform.GetValue(childObject, null);
+            var parentTransform = _gameObjectTransform.GetValue(parentObject, null);
             if (childTransform == null || parentTransform == null)
             {
                 return;
             }
 
             var childTransformType = childTransform.GetType();
-            var setParent = childTransformType.GetMethod("SetParent", new[] { parentTransform.GetType(), typeof(bool) });
-            if (setParent != null)
+            var setParentMethod = childTransformType.GetMethod("SetParent", new[] { parentTransform.GetType(), typeof(bool) });
+            if (setParentMethod != null)
             {
-                setParent.Invoke(childTransform, new[] { parentTransform, (object)false });
+                setParentMethod.Invoke(childTransform, new[] { parentTransform, (object)false });
             }
 
-            var zero = Activator.CreateInstance(_vector3Type, new object[] { 0f, 0f, 0f });
-            var one = Activator.CreateInstance(_vector3Type, new object[] { 1f, 1f, 1f });
-            childTransformType.GetProperty("localPosition").SetValue(childTransform, zero, null);
-            childTransformType.GetProperty("localEulerAngles").SetValue(childTransform, zero, null);
-            childTransformType.GetProperty("localScale").SetValue(childTransform, one, null);
+            var localPosProp = childTransformType.GetProperty("localPosition");
+            var localEulerProp = childTransformType.GetProperty("localEulerAngles");
+            var localScaleProp = childTransformType.GetProperty("localScale");
+
+            if (localPosProp != null)
+            {
+                localPosProp.SetValue(childTransform, GetCachedZeroVector3(), null);
+            }
+            if (localEulerProp != null)
+            {
+                localEulerProp.SetValue(childTransform, GetCachedZeroVector3(), null);
+            }
+            if (localScaleProp != null)
+            {
+                localScaleProp.SetValue(childTransform, GetCachedOneVector3(), null);
+            }
         }
 
         private void ApplyLineMeshData(object unityMesh, Float3[] vertices, int[] indices, float width, ReferenceModel model)
@@ -4193,7 +4320,7 @@ namespace Stencil
                 return;
             }
 
-            var clearMethod = _meshType.GetMethod("Clear", Type.EmptyTypes);
+            var clearMethod = _meshClear;
             if (clearMethod != null)
             {
                 clearMethod.Invoke(unityMesh, null);

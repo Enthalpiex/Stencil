@@ -94,6 +94,14 @@ namespace Stencil
         private KeyCode _toggleGizmoKey = KeyCode.F6;
         private HotkeyBindingTarget _hotkeyRecordingTarget = HotkeyBindingTarget.None;
 
+        // Cached reflection for input lock (P0 fix: avoid per-call Type.GetType)
+        private static Type _controlTypesType;
+        private static Type _inputLockType;
+        private static MethodInfo _setControlLockMethod;
+        private static MethodInfo _removeControlLockMethod;
+        private static long _cachedControlTypesMask;
+        private static bool _inputLockReflectionCached;
+
         private const float AutoSaveDelaySeconds = 1.5f;
         private const string EditorSettingsFileName = "editor-settings.cfg";
 
@@ -241,6 +249,12 @@ namespace Stencil
             {
                 _runtime.Dispose();
                 _runtime = null;
+            }
+
+            if (_colorWheelTexture != null)
+            {
+                Destroy(_colorWheelTexture);
+                _colorWheelTexture = null;
             }
 
             SaveEditorSettings();
@@ -1728,6 +1742,41 @@ namespace Stencil
             }
         }
 
+        private static void EnsureInputLockReflectionCached()
+        {
+            if (_inputLockReflectionCached)
+            {
+                return;
+            }
+
+            _inputLockReflectionCached = true;
+
+            _controlTypesType = Type.GetType("ControlTypes, Assembly-CSharp");
+            _inputLockType = Type.GetType("InputLockManager, Assembly-CSharp");
+
+            if (_controlTypesType == null || _inputLockType == null)
+            {
+                return;
+            }
+
+            long mask = 0;
+            mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_LOCK");
+            mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_ICON_HOVER");
+            mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_PAD_PICK_PLACE");
+            mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_PAD_PICK_COPY");
+            mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_GIZMO_TOOLS");
+            mask |= TryGetControlTypesValue(_controlTypesType, "CAMERACONTROLS");
+
+            if (mask == 0)
+            {
+                mask = TryGetControlTypesValue(_controlTypesType, "ALLBUTCAMERAS");
+            }
+
+            _cachedControlTypesMask = mask;
+            _setControlLockMethod = _inputLockType.GetMethod("SetControlLock", new[] { _controlTypesType, typeof(string) });
+            _removeControlLockMethod = _inputLockType.GetMethod("RemoveControlLock", new[] { typeof(string) });
+        }
+
         private void ApplyPanelInputLock()
         {
             if (_inputLocked)
@@ -1737,38 +1786,16 @@ namespace Stencil
 
             try
             {
-                var controlTypesType = Type.GetType("ControlTypes, Assembly-CSharp");
-                var inputLockType = Type.GetType("InputLockManager, Assembly-CSharp");
-                if (controlTypesType == null || inputLockType == null)
+                EnsureInputLockReflectionCached();
+
+                if (_controlTypesType == null || _inputLockType == null || _cachedControlTypesMask == 0 || _setControlLockMethod == null)
                 {
                     return;
                 }
 
-                long mask = 0;
-                mask |= TryGetControlTypesValue(controlTypesType, "EDITOR_LOCK");
-                mask |= TryGetControlTypesValue(controlTypesType, "EDITOR_ICON_HOVER");
-                mask |= TryGetControlTypesValue(controlTypesType, "EDITOR_PAD_PICK_PLACE");
-                mask |= TryGetControlTypesValue(controlTypesType, "EDITOR_PAD_PICK_COPY");
-                mask |= TryGetControlTypesValue(controlTypesType, "EDITOR_GIZMO_TOOLS");
-                mask |= TryGetControlTypesValue(controlTypesType, "CAMERACONTROLS");
-
-                if (mask == 0)
-                {
-                    mask = TryGetControlTypesValue(controlTypesType, "ALLBUTCAMERAS");
-                }
-
-                if (mask == 0)
-                {
-                    return;
-                }
-
-                var flags = Enum.ToObject(controlTypesType, mask);
-                var setLock = inputLockType.GetMethod("SetControlLock", new[] { controlTypesType, typeof(string) });
-                if (setLock != null)
-                {
-                    setLock.Invoke(null, new[] { flags, (object)InputLockId });
-                    _inputLocked = true;
-                }
+                var flags = Enum.ToObject(_controlTypesType, _cachedControlTypesMask);
+                _setControlLockMethod.Invoke(null, new[] { flags, (object)InputLockId });
+                _inputLocked = true;
             }
             catch (Exception ex)
             {
@@ -1785,17 +1812,11 @@ namespace Stencil
 
             try
             {
-                var inputLockType = Type.GetType("InputLockManager, Assembly-CSharp");
-                if (inputLockType == null)
-                {
-                    _inputLocked = false;
-                    return;
-                }
+                EnsureInputLockReflectionCached();
 
-                var removeLock = inputLockType.GetMethod("RemoveControlLock", new[] { typeof(string) });
-                if (removeLock != null)
+                if (_removeControlLockMethod != null)
                 {
-                    removeLock.Invoke(null, new object[] { InputLockId });
+                    _removeControlLockMethod.Invoke(null, new object[] { InputLockId });
                 }
             }
             catch (Exception ex)
