@@ -11,16 +11,52 @@ namespace Stencil
     {
         public Float3[] Vertices { get; private set; }
         public int[] Triangles { get; private set; }
+        public Float2[] UVs { get; private set; }
+        public Float3[] Normals { get; private set; }
+        public ReferenceSubmeshData[] Submeshes { get; private set; }
 
         public ReferenceMeshData(Float3[] vertices, int[] triangles)
+            : this(vertices, triangles, null, null, null)
+        {
+        }
+
+        public ReferenceMeshData(Float3[] vertices, int[] triangles, Float2[] uvs, Float3[] normals)
+            : this(vertices, triangles, uvs, normals, null)
+        {
+        }
+
+        public ReferenceMeshData(
+            Float3[] vertices,
+            int[] triangles,
+            Float2[] uvs,
+            Float3[] normals,
+            ReferenceSubmeshData[] submeshes)
         {
             Vertices = vertices ?? new Float3[0];
             Triangles = triangles ?? new int[0];
+            UVs = uvs ?? new Float2[0];
+            Normals = normals ?? new Float3[0];
+            Submeshes = submeshes ?? new ReferenceSubmeshData[0];
         }
 
         public bool HasGeometry
         {
             get { return Vertices.Length > 0 && Triangles.Length > 0; }
+        }
+
+        public bool HasUVs
+        {
+            get { return UVs.Length == Vertices.Length && Vertices.Length > 0; }
+        }
+
+        public bool HasNormals
+        {
+            get { return Normals.Length == Vertices.Length && Vertices.Length > 0; }
+        }
+
+        public bool HasSubmeshes
+        {
+            get { return Submeshes.Length > 0; }
         }
     }
 
@@ -68,6 +104,7 @@ namespace Stencil
         public bool AffectsPhysics { get; private set; }
         public ReferenceModelTransform Transform { get; private set; }
         public ReferenceMeshData Mesh { get; private set; }
+        public ReferenceMaterialDefinition[] Materials { get; private set; }
         public ReferenceDisplayMode DisplayMode { get; private set; }
         public Float4 TintColor { get; private set; }
         public Float4 SliceOutlineColor { get; private set; }
@@ -83,6 +120,15 @@ namespace Stencil
         public Float3 PivotOffset { get; private set; }
 
         public ReferenceModel(string sourcePath, ReferenceModelFormat format, ReferenceMeshData mesh)
+            : this(sourcePath, format, mesh, null)
+        {
+        }
+
+        public ReferenceModel(
+            string sourcePath,
+            ReferenceModelFormat format,
+            ReferenceMeshData mesh,
+            ReferenceMaterialDefinition[] materials)
         {
             if (string.IsNullOrWhiteSpace(sourcePath))
             {
@@ -98,6 +144,7 @@ namespace Stencil
             Transform = new ReferenceModelTransform();
             Transform.SetScale(new Float3(0.02f, 0.02f, 0.02f));
             Mesh = mesh ?? new ReferenceMeshData(new Float3[0], new int[0]);
+            Materials = materials ?? new ReferenceMaterialDefinition[0];
             if (format == ReferenceModelFormat.Stl)
             {
                 // STL commonly uses Z-up. Convert its vertices into Unity coordinates
@@ -112,7 +159,7 @@ namespace Stencil
             DisplayMode = ReferenceDisplayMode.Mixed;
             TintColor = Float4.White;
             SliceOutlineColor = new Float4(1f, 0.42f, 0.08f, 1f);
-            SliceOutlineWidth = 1f;
+            SliceOutlineWidth = 0.02f;
             SliceMode = ReferenceSliceMode.All;
             SliceSide = ReferenceSliceSide.Positive;
             SlicePlane1Position = Float3.Zero;
@@ -139,7 +186,13 @@ namespace Stencil
 
             var triangles = new int[mesh.Triangles.Length];
             Array.Copy(mesh.Triangles, triangles, mesh.Triangles.Length);
-            return new ReferenceMeshData(vertices, triangles);
+            var normals = new Float3[mesh.Normals.Length];
+            for (var i = 0; i < mesh.Normals.Length; i++)
+            {
+                var normal = mesh.Normals[i];
+                normals[i] = new Float3(normal.X, normal.Z, -normal.Y);
+            }
+            return new ReferenceMeshData(vertices, triangles, mesh.UVs, normals, mesh.Submeshes);
         }
 
         private static void CalculateMeshBounds(ReferenceMeshData mesh, out Float3 center, out Float3 size)
@@ -194,7 +247,7 @@ namespace Stencil
 
             var triangles = new int[mesh.Triangles.Length];
             Array.Copy(mesh.Triangles, triangles, mesh.Triangles.Length);
-            return new ReferenceMeshData(vertices, triangles);
+            return new ReferenceMeshData(vertices, triangles, mesh.UVs, mesh.Normals, mesh.Submeshes);
         }
 
         public void SetOpacity(float opacity)
@@ -445,60 +498,170 @@ namespace Stencil
                 { ".stl", ReferenceModelFormat.Stl }
             };
 
+        private sealed class ObjImportResult
+        {
+            public ReferenceMeshData Mesh;
+            public ReferenceMaterialDefinition[] Materials;
+        }
+
         private sealed class ObjMeshImporter
         {
             private struct FaceVertex
             {
                 public int VertexIndex;
+                public int UVIndex;
+                public int NormalIndex;
             }
 
-            public ReferenceMeshData Import(string localPath)
+            private sealed class MaterialBuilder
+            {
+                public string Name;
+                public Float3 DiffuseColor = Float3.One;
+                public bool HasExplicitDiffuseColor;
+                public string DiffuseTexturePath;
+                public float Opacity = 1f;
+
+                public ReferenceMaterialDefinition Build()
+                {
+                    return new ReferenceMaterialDefinition(
+                        Name,
+                        DiffuseColor,
+                        HasExplicitDiffuseColor,
+                        DiffuseTexturePath,
+                        Opacity);
+                }
+            }
+
+            private sealed class ComponentBucket
+            {
+                public string MaterialName;
+                public string ComponentName;
+                public List<int> Triangles = new List<int>();
+            }
+
+            private sealed class SubmeshBuilder
+            {
+                public string MaterialName;
+                public string DiffuseTextureOverridePath;
+                public List<int> Triangles = new List<int>();
+                public List<string> ComponentNames = new List<string>();
+            }
+
+            public ObjImportResult Import(string localPath)
             {
                 var rawVertices = new List<Float3>();
+                var rawUVs = new List<Float2>();
+                var rawNormals = new List<Float3>();
                 var outVertices = new List<Float3>();
+                var outUVs = new List<Float2>();
+                var outNormals = new List<Float3>();
                 var outTriangles = new List<int>();
+                var componentBuckets = new Dictionary<string, ComponentBucket>(StringComparer.Ordinal);
+                var componentOrder = new List<string>();
+                var submeshOrder = new List<string>();
+                var seenMaterials = new HashSet<string>(StringComparer.Ordinal);
+                var materialDefinitions = new Dictionary<string, ReferenceMaterialDefinition>(StringComparer.Ordinal);
+                var materialOrder = new List<string>();
+                var currentMaterial = string.Empty;
+                var currentGroup = string.Empty;
+                var hasUVs = false;
+                var hasNormals = false;
 
                 using (var reader = new StreamReader(localPath))
                 {
                     string line;
                     while ((line = reader.ReadLine()) != null)
                     {
-                        line = line.Trim();
-                        if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                        string directive;
+                        string value;
+                        if (!TryReadDirective(line, out directive, out value))
                         {
                             continue;
                         }
 
-                        if (line.StartsWith("v ", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(directive, "v", StringComparison.OrdinalIgnoreCase))
                         {
-                            var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                            if (parts.Length < 4)
+                            var parts = SplitArguments(value);
+                            if (parts.Length >= 3)
                             {
-                                continue;
+                                rawVertices.Add(new Float3(
+                                    ParseObjFloat(parts[0]),
+                                    ParseObjFloat(parts[1]),
+                                    ParseObjFloat(parts[2])));
+                            }
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "vt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = SplitArguments(value);
+                            if (parts.Length >= 2)
+                            {
+                                rawUVs.Add(new Float2(ParseObjFloat(parts[0]), ParseObjFloat(parts[1])));
+                            }
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "vn", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = SplitArguments(value);
+                            if (parts.Length >= 3)
+                            {
+                                rawNormals.Add(new Float3(
+                                    ParseObjFloat(parts[0]),
+                                    ParseObjFloat(parts[1]),
+                                    ParseObjFloat(parts[2])));
+                            }
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "mtllib", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ParseMaterialLibraries(
+                                localPath,
+                                value,
+                                materialDefinitions,
+                                materialOrder);
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "usemtl", StringComparison.OrdinalIgnoreCase))
+                        {
+                            currentMaterial = Unquote(value.Trim());
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "g", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(directive, "o", StringComparison.OrdinalIgnoreCase))
+                        {
+                            currentGroup = Unquote(value.Trim());
+                            continue;
+                        }
+
+                        if (!string.Equals(directive, "f", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var faceParts = SplitArguments(value);
+                        if (faceParts.Length < 3)
+                        {
+                            continue;
+                        }
+
+                        var face = new List<FaceVertex>(faceParts.Length);
+                        for (var i = 0; i < faceParts.Length; i++)
+                        {
+                            if (faceParts[i].StartsWith("#", StringComparison.Ordinal))
+                            {
+                                break;
                             }
 
-                            rawVertices.Add(new Float3(
-                                ParseObjFloat(parts[1]),
-                                ParseObjFloat(parts[2]),
-                                ParseObjFloat(parts[3])));
-                            continue;
-                        }
-
-                        if (!line.StartsWith("f ", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        var faceParts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (faceParts.Length < 4)
-                        {
-                            continue;
-                        }
-
-                        var face = new List<FaceVertex>();
-                        for (var i = 1; i < faceParts.Length; i++)
-                        {
-                            var fv = ParseFaceVertex(faceParts[i], rawVertices.Count);
+                            var fv = ParseFaceVertex(
+                                faceParts[i],
+                                rawVertices.Count,
+                                rawUVs.Count,
+                                rawNormals.Count);
                             if (fv.VertexIndex < 0 || fv.VertexIndex >= rawVertices.Count)
                             {
                                 face.Clear();
@@ -513,51 +676,580 @@ namespace Stencil
                             continue;
                         }
 
-                        // Triangulate polygon as a fan: (0, i, i+1)
+                        if (seenMaterials.Add(currentMaterial))
+                        {
+                            submeshOrder.Add(currentMaterial);
+                        }
+
+                        var componentName = string.IsNullOrWhiteSpace(currentGroup)
+                            ? "<ungrouped>"
+                            : currentGroup;
+                        var componentKey = currentMaterial + "\u001f" + componentName;
+                        ComponentBucket componentBucket;
+                        if (!componentBuckets.TryGetValue(componentKey, out componentBucket))
+                        {
+                            componentBucket = new ComponentBucket
+                            {
+                                MaterialName = currentMaterial,
+                                ComponentName = componentName
+                            };
+                            componentBuckets[componentKey] = componentBucket;
+                            componentOrder.Add(componentKey);
+                        }
+
+                        // OBJ has independent position/UV/normal indices. Expanding every
+                        // face corner gives Unity one aligned index stream without losing seams.
                         for (var i = 1; i + 1 < face.Count; i++)
                         {
-                            AddFaceVertex(face[0], rawVertices, outVertices, outTriangles);
-                            AddFaceVertex(face[i], rawVertices, outVertices, outTriangles);
-                            AddFaceVertex(face[i + 1], rawVertices, outVertices, outTriangles);
+                            AddFaceVertex(
+                                face[0],
+                                rawVertices,
+                                rawUVs,
+                                rawNormals,
+                                outVertices,
+                                outUVs,
+                                outNormals,
+                                outTriangles,
+                                componentBucket.Triangles,
+                                ref hasUVs,
+                                ref hasNormals);
+                            AddFaceVertex(
+                                face[i],
+                                rawVertices,
+                                rawUVs,
+                                rawNormals,
+                                outVertices,
+                                outUVs,
+                                outNormals,
+                                outTriangles,
+                                componentBucket.Triangles,
+                                ref hasUVs,
+                                ref hasNormals);
+                            AddFaceVertex(
+                                face[i + 1],
+                                rawVertices,
+                                rawUVs,
+                                rawNormals,
+                                outVertices,
+                                outUVs,
+                                outNormals,
+                                outTriangles,
+                                componentBucket.Triangles,
+                                ref hasUVs,
+                                ref hasNormals);
+                            AlignTriangleWindingToNormals(
+                                outVertices,
+                                outNormals,
+                                outTriangles,
+                                componentBucket.Triangles);
                         }
                     }
                 }
 
-                return new ReferenceMeshData(outVertices.ToArray(), outTriangles.ToArray());
+                for (var i = 0; i < submeshOrder.Count; i++)
+                {
+                    var materialName = submeshOrder[i];
+                    if (!materialDefinitions.ContainsKey(materialName))
+                    {
+                        materialDefinitions[materialName] =
+                            new ReferenceMaterialDefinition(
+                                materialName,
+                                Float3.One,
+                                false,
+                                null,
+                                1f);
+                        materialOrder.Add(materialName);
+                    }
+                }
+
+                var materials = new ReferenceMaterialDefinition[materialOrder.Count];
+                for (var i = 0; i < materialOrder.Count; i++)
+                {
+                    materials[i] = materialDefinitions[materialOrder[i]];
+                }
+                if (materials.Length == 1 && string.IsNullOrWhiteSpace(materials[0].DiffuseTexturePath))
+                {
+                    var fallbackTexture = FindFallbackTexture(localPath);
+                    if (fallbackTexture != null)
+                    {
+                        materials[0] = new ReferenceMaterialDefinition(
+                            materials[0].Name,
+                            materials[0].DiffuseColor,
+                            materials[0].HasExplicitDiffuseColor,
+                            fallbackTexture,
+                            materials[0].Opacity);
+                    }
+                }
+
+                var mergedSubmeshes = new Dictionary<string, SubmeshBuilder>(StringComparer.Ordinal);
+                var mergedSubmeshOrder = new List<string>();
+                for (var i = 0; i < componentOrder.Count; i++)
+                {
+                    var component = componentBuckets[componentOrder[i]];
+                    string overridePath = null;
+                    var mergeKey = component.MaterialName;
+                    SubmeshBuilder builder;
+                    if (!mergedSubmeshes.TryGetValue(mergeKey, out builder))
+                    {
+                        builder = new SubmeshBuilder
+                        {
+                            MaterialName = component.MaterialName,
+                            DiffuseTextureOverridePath = overridePath
+                        };
+                        mergedSubmeshes[mergeKey] = builder;
+                        mergedSubmeshOrder.Add(mergeKey);
+                    }
+                    builder.Triangles.AddRange(component.Triangles);
+                    if (!builder.ComponentNames.Contains(component.ComponentName))
+                    {
+                        builder.ComponentNames.Add(component.ComponentName);
+                    }
+
+                }
+
+                var submeshes = new ReferenceSubmeshData[mergedSubmeshOrder.Count];
+                for (var i = 0; i < mergedSubmeshOrder.Count; i++)
+                {
+                    var builder = mergedSubmeshes[mergedSubmeshOrder[i]];
+                    submeshes[i] = new ReferenceSubmeshData(
+                        builder.MaterialName,
+                        builder.Triangles.ToArray(),
+                        builder.ComponentNames.ToArray(),
+                        builder.DiffuseTextureOverridePath);
+                }
+
+                var mesh = new ReferenceMeshData(
+                    outVertices.ToArray(),
+                    outTriangles.ToArray(),
+                    hasUVs ? outUVs.ToArray() : null,
+                    hasNormals ? outNormals.ToArray() : null,
+                    submeshes);
+
+                return new ObjImportResult { Mesh = mesh, Materials = materials };
             }
 
-            private static FaceVertex ParseFaceVertex(string token, int vertexCount)
+            private static FaceVertex ParseFaceVertex(
+                string token,
+                int vertexCount,
+                int uvCount,
+                int normalCount)
             {
-                var slash = token.IndexOf('/');
-                var vertexToken = slash >= 0 ? token.Substring(0, slash) : token;
+                var parts = token.Split('/');
+                var vertexIndex = parts.Length > 0 ? ParseObjIndex(parts[0], vertexCount) : -1;
+                var uvIndex = parts.Length > 1 && parts[1].Length > 0 ? ParseObjIndex(parts[1], uvCount) : -1;
+                var normalIndex = parts.Length > 2 && parts[2].Length > 0 ? ParseObjIndex(parts[2], normalCount) : -1;
 
+                return new FaceVertex
+                {
+                    VertexIndex = vertexIndex,
+                    UVIndex = uvIndex,
+                    NormalIndex = normalIndex
+                };
+            }
+
+            private static int ParseObjIndex(string value, int count)
+            {
                 int index;
-                if (!int.TryParse(vertexToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+                if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out index) || index == 0)
                 {
-                    return new FaceVertex { VertexIndex = -1 };
+                    return -1;
                 }
 
-                // OBJ uses 1-based indices; negative indices are relative to the end.
-                if (index > 0)
-                {
-                    index -= 1;
-                }
-                else if (index < 0)
-                {
-                    index = vertexCount + index;
-                }
-
-                return new FaceVertex { VertexIndex = index };
+                return index > 0 ? index - 1 : count + index;
             }
 
             private static void AddFaceVertex(
                 FaceVertex fv,
                 IList<Float3> rawVertices,
+                IList<Float2> rawUVs,
+                IList<Float3> rawNormals,
                 IList<Float3> outVertices,
-                IList<int> outTriangles)
+                IList<Float2> outUVs,
+                IList<Float3> outNormals,
+                IList<int> outTriangles,
+                IList<int> materialTriangles,
+                ref bool hasUVs,
+                ref bool hasNormals)
             {
                 outVertices.Add(rawVertices[fv.VertexIndex]);
-                outTriangles.Add(outVertices.Count - 1);
+                outUVs.Add(fv.UVIndex >= 0 && fv.UVIndex < rawUVs.Count
+                    ? rawUVs[fv.UVIndex]
+                    : new Float2(0f, 0f));
+                outNormals.Add(fv.NormalIndex >= 0 && fv.NormalIndex < rawNormals.Count
+                    ? rawNormals[fv.NormalIndex]
+                    : Float3.Zero);
+
+                if (fv.UVIndex >= 0 && fv.UVIndex < rawUVs.Count)
+                {
+                    hasUVs = true;
+                }
+                if (fv.NormalIndex >= 0 && fv.NormalIndex < rawNormals.Count)
+                {
+                    hasNormals = true;
+                }
+
+                var outputIndex = outVertices.Count - 1;
+                outTriangles.Add(outputIndex);
+                materialTriangles.Add(outputIndex);
+            }
+
+            private static void AlignTriangleWindingToNormals(
+                IList<Float3> vertices,
+                IList<Float3> normals,
+                IList<int> triangles,
+                IList<int> materialTriangles)
+            {
+                if (vertices.Count < 3 || normals.Count != vertices.Count || triangles.Count < 3)
+                {
+                    return;
+                }
+
+                var a = vertices[vertices.Count - 3];
+                var b = vertices[vertices.Count - 2];
+                var c = vertices[vertices.Count - 1];
+                var ab = new Float3(b.X - a.X, b.Y - a.Y, b.Z - a.Z);
+                var ac = new Float3(c.X - a.X, c.Y - a.Y, c.Z - a.Z);
+                var faceNormal = new Float3(
+                    ab.Y * ac.Z - ab.Z * ac.Y,
+                    ab.Z * ac.X - ab.X * ac.Z,
+                    ab.X * ac.Y - ab.Y * ac.X);
+                var na = normals[normals.Count - 3];
+                var nb = normals[normals.Count - 2];
+                var nc = normals[normals.Count - 1];
+                var importedNormal = new Float3(
+                    na.X + nb.X + nc.X,
+                    na.Y + nb.Y + nc.Y,
+                    na.Z + nb.Z + nc.Z);
+                var dot = faceNormal.X * importedNormal.X +
+                          faceNormal.Y * importedNormal.Y +
+                          faceNormal.Z * importedNormal.Z;
+
+                if (dot >= 0f || Math.Abs(dot) < 1e-12f)
+                {
+                    return;
+                }
+
+                var triangleCount = triangles.Count;
+                var swap = triangles[triangleCount - 2];
+                triangles[triangleCount - 2] = triangles[triangleCount - 1];
+                triangles[triangleCount - 1] = swap;
+
+                if (materialTriangles != null && materialTriangles.Count >= 3)
+                {
+                    var materialCount = materialTriangles.Count;
+                    swap = materialTriangles[materialCount - 2];
+                    materialTriangles[materialCount - 2] = materialTriangles[materialCount - 1];
+                    materialTriangles[materialCount - 1] = swap;
+                }
+            }
+
+            private static void ParseMaterialLibraries(
+                string objPath,
+                string value,
+                IDictionary<string, ReferenceMaterialDefinition> definitions,
+                IList<string> materialOrder)
+            {
+                var objDirectory = Path.GetDirectoryName(objPath) ?? string.Empty;
+                var combinedCandidate = ResolveRelativePath(objDirectory, Unquote(value.Trim()));
+                if (File.Exists(combinedCandidate))
+                {
+                    ParseMtlFile(combinedCandidate, definitions, materialOrder);
+                    return;
+                }
+
+                var names = TokenizeArguments(value);
+                for (var i = 0; i < names.Count; i++)
+                {
+                    var candidate = ResolveRelativePath(objDirectory, names[i]);
+                    if (File.Exists(candidate))
+                    {
+                        ParseMtlFile(candidate, definitions, materialOrder);
+                    }
+                    else
+                    {
+                        DebugLog.WriteWarning("OBJ material library not found: " + candidate);
+                    }
+                }
+            }
+
+            private static void ParseMtlFile(
+                string mtlPath,
+                IDictionary<string, ReferenceMaterialDefinition> definitions,
+                IList<string> materialOrder)
+            {
+                MaterialBuilder current = null;
+                var mtlDirectory = Path.GetDirectoryName(mtlPath) ?? string.Empty;
+
+                using (var reader = new StreamReader(mtlPath))
+                {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        string directive;
+                        string value;
+                        if (!TryReadDirective(line, out directive, out value))
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "newmtl", StringComparison.OrdinalIgnoreCase))
+                        {
+                            StoreMaterial(current, definitions, materialOrder);
+                            current = new MaterialBuilder { Name = Unquote(value.Trim()) };
+                            continue;
+                        }
+
+                        if (current == null)
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(directive, "Kd", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = SplitArguments(value);
+                            if (parts.Length >= 3)
+                            {
+                                current.DiffuseColor = new Float3(
+                                    ParseObjFloat(parts[0]),
+                                    ParseObjFloat(parts[1]),
+                                    ParseObjFloat(parts[2]));
+                                current.HasExplicitDiffuseColor = true;
+                            }
+                        }
+                        else if (string.Equals(directive, "d", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = SplitArguments(value);
+                            if (parts.Length > 0)
+                            {
+                                current.Opacity = Clamp01(ParseObjFloat(parts[0]));
+                            }
+                        }
+                        else if (string.Equals(directive, "Tr", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var parts = SplitArguments(value);
+                            if (parts.Length > 0)
+                            {
+                                current.Opacity = 1f - Clamp01(ParseObjFloat(parts[0]));
+                            }
+                        }
+                        else if (string.Equals(directive, "map_Kd", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var mapName = ExtractMapFileName(value);
+                            if (!string.IsNullOrWhiteSpace(mapName))
+                            {
+                                current.DiffuseTexturePath = ResolveRelativePath(mtlDirectory, mapName);
+                            }
+                        }
+                    }
+                }
+
+                StoreMaterial(current, definitions, materialOrder);
+            }
+
+            private static void StoreMaterial(
+                MaterialBuilder builder,
+                IDictionary<string, ReferenceMaterialDefinition> definitions,
+                IList<string> materialOrder)
+            {
+                if (builder == null || string.IsNullOrWhiteSpace(builder.Name))
+                {
+                    return;
+                }
+
+                if (!definitions.ContainsKey(builder.Name))
+                {
+                    materialOrder.Add(builder.Name);
+                }
+                definitions[builder.Name] = builder.Build();
+            }
+
+            private static string ExtractMapFileName(string value)
+            {
+                var tokens = TokenizeArguments(value);
+                var index = 0;
+                while (index < tokens.Count && tokens[index].StartsWith("-", StringComparison.Ordinal))
+                {
+                    var option = tokens[index].ToLowerInvariant();
+                    index++;
+                    if (option == "-o" || option == "-s" || option == "-t")
+                    {
+                        var numericValues = 0;
+                        float ignored;
+                        while (numericValues < 3 &&
+                               index < tokens.Count &&
+                               float.TryParse(tokens[index], NumberStyles.Float, CultureInfo.InvariantCulture, out ignored))
+                        {
+                            index++;
+                            numericValues++;
+                        }
+                    }
+                    else
+                    {
+                        var valuesToSkip = option == "-mm" ? 2 : 1;
+                        while (valuesToSkip > 0 && index < tokens.Count)
+                        {
+                            index++;
+                            valuesToSkip--;
+                        }
+                    }
+                }
+
+                if (index >= tokens.Count)
+                {
+                    return string.Empty;
+                }
+
+                var result = tokens[index];
+                for (var i = index + 1; i < tokens.Count; i++)
+                {
+                    result += " " + tokens[i];
+                }
+                return result;
+            }
+
+            private static string FindFallbackTexture(string objPath)
+            {
+                var directory = Path.GetDirectoryName(objPath) ?? string.Empty;
+                var stem = Path.GetFileNameWithoutExtension(objPath);
+                var candidates = new[]
+                {
+                    stem + "_diffuse.png",
+                    stem + "_diff.png",
+                    stem + ".png",
+                    stem + "_diffuse.jpg",
+                    stem + "_diff.jpg",
+                    stem + ".jpg",
+                    stem + "_diffuse.jpeg",
+                    stem + "_diff.jpeg",
+                    stem + ".jpeg"
+                };
+
+                for (var i = 0; i < candidates.Length; i++)
+                {
+                    var candidate = Path.Combine(directory, candidates[i]);
+                    if (File.Exists(candidate))
+                    {
+                        return Path.GetFullPath(candidate);
+                    }
+                }
+
+                return null;
+            }
+
+            private static bool TryReadDirective(string line, out string directive, out string value)
+            {
+                directive = string.Empty;
+                value = string.Empty;
+                if (line == null)
+                {
+                    return false;
+                }
+
+                var trimmed = line.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                var separator = -1;
+                for (var i = 0; i < trimmed.Length; i++)
+                {
+                    if (char.IsWhiteSpace(trimmed[i]))
+                    {
+                        separator = i;
+                        break;
+                    }
+                }
+
+                if (separator < 0)
+                {
+                    directive = trimmed;
+                    return true;
+                }
+
+                directive = trimmed.Substring(0, separator);
+                value = trimmed.Substring(separator + 1).Trim();
+                return true;
+            }
+
+            private static string[] SplitArguments(string value)
+            {
+                return value.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            }
+
+            private static List<string> TokenizeArguments(string value)
+            {
+                var tokens = new List<string>();
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    return tokens;
+                }
+
+                var current = new System.Text.StringBuilder();
+                var quote = '\0';
+                for (var i = 0; i < value.Length; i++)
+                {
+                    var c = value[i];
+                    if (quote != '\0')
+                    {
+                        if (c == quote)
+                        {
+                            quote = '\0';
+                        }
+                        else
+                        {
+                            current.Append(c);
+                        }
+                    }
+                    else if (c == '"' || c == '\'')
+                    {
+                        quote = c;
+                    }
+                    else if (char.IsWhiteSpace(c))
+                    {
+                        if (current.Length > 0)
+                        {
+                            tokens.Add(current.ToString());
+                            current.Length = 0;
+                        }
+                    }
+                    else
+                    {
+                        current.Append(c);
+                    }
+                }
+
+                if (current.Length > 0)
+                {
+                    tokens.Add(current.ToString());
+                }
+                return tokens;
+            }
+
+            private static string ResolveRelativePath(string directory, string path)
+            {
+                var normalized = Unquote(path.Trim())
+                    .Replace('/', Path.DirectorySeparatorChar)
+                    .Replace('\\', Path.DirectorySeparatorChar);
+                return Path.GetFullPath(Path.IsPathRooted(normalized)
+                    ? normalized
+                    : Path.Combine(directory, normalized));
+            }
+
+            private static string Unquote(string value)
+            {
+                if (value != null && value.Length >= 2 &&
+                    ((value[0] == '"' && value[value.Length - 1] == '"') ||
+                     (value[0] == '\'' && value[value.Length - 1] == '\'')))
+                {
+                    return value.Substring(1, value.Length - 2);
+                }
+                return value ?? string.Empty;
+            }
+
+            private static float Clamp01(float value)
+            {
+                return value < 0f ? 0f : (value > 1f ? 1f : value);
             }
 
             private static float ParseObjFloat(string value)
@@ -604,6 +1296,7 @@ namespace Stencil
             DebugLog.Write("Import detected format=" + format + " ext=" + ext + " file=" + Path.GetFileName(localPath));
 
             ReferenceMeshData mesh;
+            ReferenceMaterialDefinition[] materials = new ReferenceMaterialDefinition[0];
             var parseWatch = System.Diagnostics.Stopwatch.StartNew();
             try
             {
@@ -613,7 +1306,9 @@ namespace Stencil
                         mesh = new StlMeshImporter().Import(localPath);
                         break;
                     case ReferenceModelFormat.Obj:
-                        mesh = new ObjMeshImporter().Import(localPath);
+                        var objResult = new ObjMeshImporter().Import(localPath);
+                        mesh = objResult.Mesh;
+                        materials = objResult.Materials ?? new ReferenceMaterialDefinition[0];
                         break;
                     case ReferenceModelFormat.Fbx:
                     case ReferenceModelFormat.Dae:
@@ -642,7 +1337,7 @@ namespace Stencil
                 throw new InvalidDataException("No mesh geometry found in file: " + Path.GetFileName(localPath));
             }
 
-            var model = new ReferenceModel(localPath, format, mesh);
+            var model = new ReferenceModel(localPath, format, mesh, materials);
             importTotalWatch.Stop();
 
             var vertexCount = mesh.Vertices != null ? mesh.Vertices.Length : 0;
@@ -652,6 +1347,10 @@ namespace Stencil
                 " format=" + format +
                 " v=" + vertexCount +
                 " t=" + triangleCount +
+                " uv=" + mesh.HasUVs +
+                " n=" + mesh.HasNormals +
+                " submeshes=" + mesh.Submeshes.Length +
+                " materials=" + materials.Length +
                 " parseMs=" + parseWatch.ElapsedMilliseconds +
                 " totalMs=" + importTotalWatch.ElapsedMilliseconds);
 
@@ -679,10 +1378,20 @@ namespace Stencil
 
         public ReferenceModel AddModel(string localPath)
         {
+            return AddModel(localPath, null);
+        }
+
+        public ReferenceModel AddModel(string localPath, Action<ReferenceModel> initializeBeforeAdding)
+        {
             var importWatch = System.Diagnostics.Stopwatch.StartNew();
             var importer = new ReferenceModelImporter();
             var model = importer.Import(localPath);
             importWatch.Stop();
+
+            if (initializeBeforeAdding != null)
+            {
+                initializeBeforeAdding(model);
+            }
 
             _models.Add(model);
             if (ModelAdded != null)
@@ -1005,8 +1714,9 @@ namespace Stencil
 
                 try
                 {
-                    var model = service.AddModel(sourcePath);
-                    ApplyConfigNode(model, node, service);
+                    service.AddModel(
+                        sourcePath,
+                        model => ApplyConfigNode(model, node));
                     loaded++;
                 }
                 catch (Exception ex)
@@ -1038,15 +1748,14 @@ namespace Stencil
             node.AddValue("slicePlane2Position", ToString(model.SlicePlane2Position));
             node.AddValue("slicePlane2Rotation", ToString(model.SlicePlane2RotationEuler));
             node.AddValue("sliceOutlineColor", ToString(model.SliceOutlineColor));
-            node.AddValue("sliceOutlineWidth", ToString(model.SliceOutlineWidth));
+            node.AddValue("sliceOutlineWorldWidth", ToString(model.SliceOutlineWidth));
             return node;
         }
 
-        private static void ApplyConfigNode(ReferenceModel model, ConfigNode node, EditorReferenceModelService service)
+        private static void ApplyConfigNode(ReferenceModel model, ConfigNode node)
         {
-            var id = model.Id;
-            service.SetOpacity(id, GetFloat(node, "opacity", model.Opacity));
-            service.SetTextureRendering(id, GetBool(node, "renderTextures", model.RenderTextures));
+            model.SetOpacity(GetFloat(node, "opacity", model.Opacity));
+            model.SetTextureRendering(GetBool(node, "renderTextures", model.RenderTextures));
             var rotation = GetFloat3(node, "rotation", model.Transform.RotationEuler);
             if (model.Format == ReferenceModelFormat.Stl && Math.Abs(rotation.X + 90f) < 0.001f)
             {
@@ -1062,17 +1771,33 @@ namespace Stencil
                 position = AddLegacyPivotOffset(position, rotation, scale, model.PivotOffset);
             }
 
-            service.Rotate(id, rotation);
-            service.Scale(id, scale);
-            service.Move(id, position);
-            service.SetDisplayMode(id, GetEnum(node, "displayMode", model.DisplayMode));
-            service.SetTintColor(id, GetFloat4(node, "tintColor", model.TintColor));
-            service.SetSliceMode(id, GetEnum(node, "sliceMode", model.SliceMode));
-            service.SetSliceSide(id, GetEnum(node, "sliceSide", model.SliceSide));
-            service.SetSlicePlane1(id, GetFloat3(node, "slicePlane1Position", model.SlicePlane1Position), GetFloat3(node, "slicePlane1Rotation", model.SlicePlane1RotationEuler));
-            service.SetSlicePlane2(id, GetFloat3(node, "slicePlane2Position", model.SlicePlane2Position), GetFloat3(node, "slicePlane2Rotation", model.SlicePlane2RotationEuler));
-            service.SetSliceOutlineColor(id, GetFloat4(node, "sliceOutlineColor", model.SliceOutlineColor));
-            service.SetSliceOutlineWidth(id, GetFloat(node, "sliceOutlineWidth", model.SliceOutlineWidth));
+            model.Transform.SetRotation(rotation);
+            model.Transform.SetScale(scale);
+            model.Transform.SetPosition(position);
+            model.SetDisplayMode(GetEnum(node, "displayMode", model.DisplayMode));
+            model.SetTintColor(GetFloat4(node, "tintColor", model.TintColor));
+            model.SetSliceMode(GetEnum(node, "sliceMode", model.SliceMode));
+            model.SetSliceSide(GetEnum(node, "sliceSide", model.SliceSide));
+            model.SetSlicePlane1(
+                GetFloat3(node, "slicePlane1Position", model.SlicePlane1Position),
+                GetFloat3(node, "slicePlane1Rotation", model.SlicePlane1RotationEuler));
+            model.SetSlicePlane2(
+                GetFloat3(node, "slicePlane2Position", model.SlicePlane2Position),
+                GetFloat3(node, "slicePlane2Rotation", model.SlicePlane2RotationEuler));
+            model.SetSliceOutlineColor(GetFloat4(node, "sliceOutlineColor", model.SliceOutlineColor));
+            var savedWorldWidth = GetValue(node, "sliceOutlineWorldWidth", string.Empty);
+            if (!string.IsNullOrWhiteSpace(savedWorldWidth))
+            {
+                model.SetSliceOutlineWidth(GetFloat(node, "sliceOutlineWorldWidth", model.SliceOutlineWidth));
+            }
+            else
+            {
+                // Before absolute-width outlines, the stored value was expressed in
+                // model-local units and inherited the model transform scale.
+                var legacyLocalWidth = GetFloat(node, "sliceOutlineWidth", 1f);
+                var averageScale = (Math.Abs(scale.X) + Math.Abs(scale.Y) + Math.Abs(scale.Z)) / 3f;
+                model.SetSliceOutlineWidth(legacyLocalWidth * Math.Max(averageScale, 0.000001f));
+            }
         }
 
         private static Float3 AddLegacyPivotOffset(Float3 position, Float3 rotationEuler, Float3 scale, Float3 pivotOffset)
@@ -1673,7 +2398,7 @@ namespace Stencil
             }
 
             ScaleSelected(new Float3(scale, scale, scale));
-            _state.SetStatus("Uniform scale set to " + scale.ToString("0.###", CultureInfo.InvariantCulture));
+            _state.SetStatus("Uniform scale set to " + scale.ToString("0.######", CultureInfo.InvariantCulture));
         }
 
         public void MoveSelected(Float3 position)
@@ -1728,6 +2453,8 @@ namespace Stencil
 
     public sealed class KspReferenceModelRuntime : IDisposable
     {
+        private const float RotationGizmoRadiusScale = 0.50f;
+        private const float SliceRotationGizmoRadiusScale = 0.50f;
         private readonly EditorReferenceModelService _service;
         private readonly UnityReflectionFacade _unity;
         private readonly Dictionary<Guid, object> _visuals;
@@ -1754,6 +2481,7 @@ namespace Stencil
         private bool _slicePreviewActive;
         private Float3 _slicePreviewPosition;
         private Float3 _slicePreviewRotation;
+        private float _modelBrightness = 1f;
 
         public KspReferenceModelRuntime(EditorReferenceModelService service)
         {
@@ -1849,6 +2577,27 @@ namespace Stencil
             }
         }
 
+        public void SetModelBrightness(float brightness)
+        {
+            brightness = Mathf.Clamp(brightness, 0.25f, 3f);
+            if (Math.Abs(_modelBrightness - brightness) < 0.001f)
+            {
+                return;
+            }
+
+            _modelBrightness = brightness;
+            _unity.SetModelBrightness(brightness);
+            for (var i = 0; i < _service.Models.Count; i++)
+            {
+                var model = _service.Models[i];
+                object gameObject;
+                if (model != null && _visuals.TryGetValue(model.Id, out gameObject))
+                {
+                    _unity.ApplyVisualMode(gameObject, model, _windingFlipped);
+                }
+            }
+        }
+
         public void SetSelectedModel(Guid? modelId)
         {
             _selectedModelId = modelId;
@@ -1894,6 +2643,7 @@ namespace Stencil
 
             _unity.HideSelectionGizmo();
             _unity.ClearDeferredNormalMeshes();
+            _unity.ClearTextureCache();
         }
 
         private void OnModelAdded(ReferenceModel model)
@@ -1906,10 +2656,10 @@ namespace Stencil
             try
             {
                 var addWatch = System.Diagnostics.Stopwatch.StartNew();
-                var go = _unity.CreateReferenceObject("Stencil-Reference-" + model.Id, model.Mesh, model.Opacity);
+                var go = _unity.CreateReferenceObject("Stencil-Reference-" + model.Id, model);
                 _visuals[model.Id] = go;
                 _unity.ApplyTransform(go, model.Transform);
-                _unity.ApplyVisualMode(go, model);
+                _unity.ApplyVisualMode(go, model, _windingFlipped);
                 _visualSignatures[model.Id] = GetVisualSignature(model);
                 if (_windingFlipped)
                 {
@@ -1947,13 +2697,12 @@ namespace Stencil
 
             try
             {
-                _unity.ApplyOpacity(go, model.Opacity);
                 _unity.ApplyTransform(go, model.Transform);
                 var visualSignature = GetVisualSignature(model);
                 int previousVisualSignature;
                 if (!_visualSignatures.TryGetValue(model.Id, out previousVisualSignature) || previousVisualSignature != visualSignature)
                 {
-                    _unity.ApplyVisualMode(go, model);
+                    _unity.ApplyVisualMode(go, model, _windingFlipped);
                     _visualSignatures[model.Id] = visualSignature;
                 }
             }
@@ -1993,10 +2742,17 @@ namespace Stencil
             {
                 var hash = 17;
                 hash = (hash * 31) + model.DisplayMode.GetHashCode();
+                hash = (hash * 31) + model.Opacity.GetHashCode();
+                hash = (hash * 31) + model.RenderTextures.GetHashCode();
                 hash = (hash * 31) + model.TintColor.X.GetHashCode();
                 hash = (hash * 31) + model.TintColor.Y.GetHashCode();
                 hash = (hash * 31) + model.TintColor.Z.GetHashCode();
                 hash = (hash * 31) + model.TintColor.W.GetHashCode();
+                // Absolute-width slice outlines must rebuild their local geometry
+                // whenever the parent model scale changes.
+                hash = (hash * 31) + model.Transform.Scale.X.GetHashCode();
+                hash = (hash * 31) + model.Transform.Scale.Y.GetHashCode();
+                hash = (hash * 31) + model.Transform.Scale.Z.GetHashCode();
                 hash = (hash * 31) + model.SliceMode.GetHashCode();
                 hash = (hash * 31) + model.SliceSide.GetHashCode();
                 hash = (hash * 31) + model.SlicePlane1Position.X.GetHashCode();
@@ -2109,6 +2865,7 @@ namespace Stencil
             var centerRadius = axisWidth * 1.35f;
             var axisStart = centerRadius * 0.35f;
             var arrowLength = Mathf.Max(axisLength * 0.62f, centerRadius * 2.8f);
+            var rotationRadius = axisLength * RotationGizmoRadiusScale;
             var modelRotation = Quaternion.Euler(
                 selected.Transform.RotationEuler.X,
                 selected.Transform.RotationEuler.Y,
@@ -2124,7 +2881,7 @@ namespace Stencil
             {
                 _hoveredGizmoAxis = _gizmoMode == 0
                     ? HitTestGizmoAxis(ray, center, axisStart, arrowLength, axisWidth)
-                    : HitTestRotationAxis(ray, center, axisLength, axisWidth, modelRotation);
+                    : HitTestRotationAxis(ray, center, rotationRadius, axisWidth, modelRotation);
             }
 
             _gizmoCenterHovered = HitTestGizmoCenter(ray, center, centerRadius * 1.6f);
@@ -2186,7 +2943,7 @@ namespace Stencil
                 _activeGizmoAxis = -1;
                 _hoveredGizmoAxis = _gizmoMode == 0
                     ? HitTestGizmoAxis(ray, center, axisStart, arrowLength, axisWidth)
-                    : HitTestRotationAxis(ray, center, axisLength, axisWidth, modelRotation);
+                    : HitTestRotationAxis(ray, center, rotationRadius, axisWidth, modelRotation);
             }
         }
 
@@ -2202,7 +2959,7 @@ namespace Stencil
                 localPosition.Z * model.Transform.Scale.Z);
             var worldCenter = ToVector3(model.Transform.Position) + modelRotation * scaledLocalPosition;
             var worldNormal = worldRotation * Vector3.right;
-            var ringRadius = axisLength * 0.58f;
+            var ringRadius = axisLength * SliceRotationGizmoRadiusScale;
             var normalLength = axisLength * 0.72f;
 
             if (_activeGizmoAxis < 0)
@@ -2240,7 +2997,7 @@ namespace Stencil
                     var parameter = GetRayAxisParameter(ray, _dragStartGizmoCenter, _sliceDragStartWorldNormal);
                     var worldDelta = parameter - _dragStartAxisParameter;
                     var localNormal = planeLocalRotation * Vector3.right;
-                    var uniformScale = Mathf.Max(0.0001f, (model.Transform.Scale.X + model.Transform.Scale.Y + model.Transform.Scale.Z) / 3f);
+                    var uniformScale = Mathf.Max(0.000001f, (model.Transform.Scale.X + model.Transform.Scale.Y + model.Transform.Scale.Z) / 3f);
                     var localDelta = worldDelta / uniformScale;
                     var position = new Float3(
                         _dragStartPosition.X + localNormal.x * localDelta,
@@ -2531,10 +3288,16 @@ namespace Stencil
 
     public sealed class UnityReflectionFacade
     {
+        private const float RotationGizmoRadiusScale = 0.50f;
+        private const float SliceRotationGizmoRadiusScale = 0.50f;
         private const float SliceEpsilon = 0.0001f;
         private const int FastPathNormalLimitVertices = 750000;
         private const int RealtimeSliceMaxTriangles = 300000;
         private const int RealtimeSliceMaxOutlineSegments = 120000;
+        private const int FeatureEdgeMaxSegments = 350000;
+        private const float FeatureEdgeSharpDotThreshold = 0.8660254f;
+        private const float FeatureEdgeNormalSplitDotThreshold = 0.999f;
+        private const double FeatureVertexQuantization = 100000.0;
         private const float SliceOutlineThinThreshold = 0.001f;
 
         private sealed class SliceCacheEntry
@@ -2565,12 +3328,127 @@ namespace Stencil
             }
         }
 
+        private sealed class FeatureEdgeCacheEntry
+        {
+            public readonly ReferenceMeshData Source;
+            public readonly Float3[] Vertices;
+            public readonly int[] Indices;
+
+            public FeatureEdgeCacheEntry(ReferenceMeshData source, Float3[] vertices, int[] indices)
+            {
+                Source = source;
+                Vertices = vertices ?? new Float3[0];
+                Indices = indices ?? new int[0];
+            }
+        }
+
+        private struct FeatureVertexKey : IEquatable<FeatureVertexKey>
+        {
+            public readonly long X;
+            public readonly long Y;
+            public readonly long Z;
+
+            public FeatureVertexKey(Float3 vertex)
+            {
+                X = (long)Math.Round(vertex.X * FeatureVertexQuantization);
+                Y = (long)Math.Round(vertex.Y * FeatureVertexQuantization);
+                Z = (long)Math.Round(vertex.Z * FeatureVertexQuantization);
+            }
+
+            public bool Equals(FeatureVertexKey other)
+            {
+                return X == other.X && Y == other.Y && Z == other.Z;
+            }
+
+            public override bool Equals(object value)
+            {
+                return value is FeatureVertexKey && Equals((FeatureVertexKey)value);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    var hash = X.GetHashCode();
+                    hash = (hash * 397) ^ Y.GetHashCode();
+                    hash = (hash * 397) ^ Z.GetHashCode();
+                    return hash;
+                }
+            }
+        }
+
+        private struct FeatureEdgeKey : IEquatable<FeatureEdgeKey>
+        {
+            public readonly FeatureVertexKey A;
+            public readonly FeatureVertexKey B;
+
+            public FeatureEdgeKey(Float3 a, Float3 b)
+            {
+                var ka = new FeatureVertexKey(a);
+                var kb = new FeatureVertexKey(b);
+                if (CompareFeatureVertexKeys(ka, kb) <= 0)
+                {
+                    A = ka;
+                    B = kb;
+                }
+                else
+                {
+                    A = kb;
+                    B = ka;
+                }
+            }
+
+            public bool Equals(FeatureEdgeKey other)
+            {
+                return A.Equals(other.A) && B.Equals(other.B);
+            }
+
+            public override bool Equals(object value)
+            {
+                return value is FeatureEdgeKey && Equals((FeatureEdgeKey)value);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    return (A.GetHashCode() * 397) ^ B.GetHashCode();
+                }
+            }
+        }
+
+        private sealed class FeatureEdgeInfo
+        {
+            public readonly Float3 A;
+            public readonly Float3 B;
+            public readonly Vector3 FirstNormal;
+            public readonly Vector3 FirstShadingNormal;
+            public int FaceCount;
+            public bool IsSharp;
+
+            public FeatureEdgeInfo(
+                Float3 a,
+                Float3 b,
+                Vector3 normal,
+                Vector3 shadingNormal)
+            {
+                A = a;
+                B = b;
+                FirstNormal = normal;
+                FirstShadingNormal = shadingNormal;
+                FaceCount = 1;
+            }
+        }
+
         private readonly Type _gameObjectType;
         private readonly Type _meshType;
         private readonly Type _meshFilterType;
         private readonly Type _meshRendererType;
         private readonly Type _shaderType;
         private readonly Type _materialType;
+        private readonly Type _texture2DType;
+        private Type _imageConversionType;
+        private readonly Type _vector2Type;
         private readonly Type _vector3Type;
         private readonly Type _colorType;
         private readonly Type _unityObjectType;
@@ -2584,10 +3462,16 @@ namespace Stencil
 
         private readonly PropertyInfo _meshFilterSharedMesh;
         private readonly PropertyInfo _meshRendererMaterial;
+        private readonly PropertyInfo _meshRendererMaterials;
         private readonly PropertyInfo _meshRendererSortingOrder;
+        private readonly PropertyInfo _meshRendererEnabled;
 
         private readonly PropertyInfo _meshVertices;
         private readonly PropertyInfo _meshTriangles;
+        private readonly PropertyInfo _meshUV;
+        private readonly PropertyInfo _meshNormals;
+        private readonly PropertyInfo _meshSubMeshCount;
+        private readonly MethodInfo _meshSetTriangles;
         private readonly MethodInfo _meshRecalculateNormals;
         private readonly MethodInfo _meshRecalculateBounds;
         private readonly MethodInfo _meshClear;
@@ -2596,9 +3480,16 @@ namespace Stencil
         private readonly MethodInfo _shaderFind;
         private readonly PropertyInfo _materialShader;
         private readonly PropertyInfo _materialColor;
+        private readonly PropertyInfo _materialMainTexture;
         private readonly MethodInfo _materialSetInt;
         private readonly MethodInfo _materialSetFloat;
+        private readonly MethodInfo _materialSetOverrideTag;
+        private readonly MethodInfo _materialEnableKeyword;
+        private readonly MethodInfo _materialDisableKeyword;
         private readonly PropertyInfo _materialRenderQueue;
+        private readonly MethodInfo _textureLoadImage;
+        private MethodInfo _imageConversionLoadImage;
+        private bool _imageConversionResolutionAttempted;
 
         // Cached zero and one Vector3 instances (avoid per-frame Activator.CreateInstance)
         private object _cachedZeroVector3;
@@ -2607,6 +3498,12 @@ namespace Stencil
         private readonly Dictionary<Guid, SliceCacheEntry> _sliceCache = new Dictionary<Guid, SliceCacheEntry>();
         private readonly Dictionary<Guid, object> _sliceOutlineObjects = new Dictionary<Guid, object>();
         private readonly Dictionary<Guid, SliceInputMeshCacheEntry> _sliceInputMeshCache = new Dictionary<Guid, SliceInputMeshCacheEntry>();
+        private readonly Dictionary<Guid, FeatureEdgeCacheEntry> _featureEdgeCache = new Dictionary<Guid, FeatureEdgeCacheEntry>();
+        private readonly Dictionary<Guid, object> _featureEdgeObjects = new Dictionary<Guid, object>();
+        private readonly Dictionary<string, object> _textureCache =
+            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _missingTexturePaths =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Queue<Mesh> _deferredNormalMeshes = new Queue<Mesh>();
         private readonly HashSet<Mesh> _deferredNormalMeshSet = new HashSet<Mesh>();
         private object _selectionGizmoRoot;
@@ -2617,6 +3514,7 @@ namespace Stencil
         private int _lastGizmoActiveAxis = -2;
         private int _lastGizmoHoveredAxis = -2;
         private int _lastGizmoMode = -1;
+        private float _modelBrightness = 1f;
 
         public UnityReflectionFacade()
         {
@@ -2626,6 +3524,8 @@ namespace Stencil
             _meshRendererType = ResolveUnityType("UnityEngine.MeshRenderer");
             _shaderType = ResolveUnityType("UnityEngine.Shader");
             _materialType = ResolveUnityType("UnityEngine.Material");
+            _texture2DType = ResolveUnityType("UnityEngine.Texture2D");
+            _vector2Type = ResolveUnityType("UnityEngine.Vector2");
             _vector3Type = ResolveUnityType("UnityEngine.Vector3");
             _colorType = ResolveUnityType("UnityEngine.Color");
             _unityObjectType = ResolveUnityType("UnityEngine.Object");
@@ -2649,8 +3549,14 @@ namespace Stencil
             _meshRendererMaterial = _meshRendererType != null
                 ? _meshRendererType.GetProperty("material")
                 : null;
+            _meshRendererMaterials = _meshRendererType != null
+                ? _meshRendererType.GetProperty("materials")
+                : null;
             _meshRendererSortingOrder = _meshRendererType != null
                 ? _meshRendererType.GetProperty("sortingOrder")
+                : null;
+            _meshRendererEnabled = _meshRendererType != null
+                ? _meshRendererType.GetProperty("enabled")
                 : null;
 
             _meshVertices = _meshType != null
@@ -2658,6 +3564,18 @@ namespace Stencil
                 : null;
             _meshTriangles = _meshType != null
                 ? _meshType.GetProperty("triangles")
+                : null;
+            _meshUV = _meshType != null
+                ? _meshType.GetProperty("uv")
+                : null;
+            _meshNormals = _meshType != null
+                ? _meshType.GetProperty("normals")
+                : null;
+            _meshSubMeshCount = _meshType != null
+                ? _meshType.GetProperty("subMeshCount")
+                : null;
+            _meshSetTriangles = _meshType != null
+                ? _meshType.GetMethod("SetTriangles", new[] { typeof(int[]), typeof(int) })
                 : null;
             _meshRecalculateNormals = _meshType != null
                 ? _meshType.GetMethod("RecalculateNormals", Type.EmptyTypes)
@@ -2682,26 +3600,120 @@ namespace Stencil
             _materialColor = _materialType != null
                 ? _materialType.GetProperty("color")
                 : null;
+            _materialMainTexture = _materialType != null
+                ? _materialType.GetProperty("mainTexture")
+                : null;
             _materialSetInt = _materialType != null
                 ? _materialType.GetMethod("SetInt", new[] { typeof(string), typeof(int) })
                 : null;
             _materialSetFloat = _materialType != null
                 ? _materialType.GetMethod("SetFloat", new[] { typeof(string), typeof(float) })
                 : null;
+            _materialSetOverrideTag = _materialType != null
+                ? _materialType.GetMethod("SetOverrideTag", new[] { typeof(string), typeof(string) })
+                : null;
+            _materialEnableKeyword = _materialType != null
+                ? _materialType.GetMethod("EnableKeyword", new[] { typeof(string) })
+                : null;
+            _materialDisableKeyword = _materialType != null
+                ? _materialType.GetMethod("DisableKeyword", new[] { typeof(string) })
+                : null;
             _materialRenderQueue = _materialType != null
                 ? _materialType.GetProperty("renderQueue")
                 : null;
+            _textureLoadImage = _texture2DType != null
+                ? _texture2DType.GetMethod("LoadImage", new[] { typeof(byte[]) })
+                : null;
+            _imageConversionType = null;
+            _imageConversionLoadImage = null;
+            _imageConversionResolutionAttempted = false;
         }
 
         private static Type ResolveUnityType(string fullName)
         {
-            var type = Type.GetType(fullName + ", UnityEngine.CoreModule");
-            if (type != null)
+            var assemblies = new[]
             {
-                return type;
+                "UnityEngine.CoreModule",
+                "UnityEngine.ImageConversionModule",
+                "UnityEngine"
+            };
+
+            var loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (var i = 0; i < loadedAssemblies.Length; i++)
+            {
+                var loadedType = loadedAssemblies[i].GetType(fullName, false);
+                if (loadedType != null)
+                {
+                    return loadedType;
+                }
             }
 
-            return Type.GetType(fullName + ", UnityEngine");
+            for (var i = 0; i < assemblies.Length; i++)
+            {
+                var type = Type.GetType(fullName + ", " + assemblies[i]);
+                if (type != null)
+                {
+                    return type;
+                }
+
+            }
+
+            return null;
+        }
+
+        public void SetModelBrightness(float brightness)
+        {
+            _modelBrightness = Mathf.Clamp(brightness, 0.25f, 3f);
+        }
+
+        private void EnsureImageConversionLoader()
+        {
+            if (_imageConversionResolutionAttempted || _textureLoadImage != null)
+            {
+                return;
+            }
+
+            _imageConversionResolutionAttempted = true;
+            var loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
+            for (var i = 0; i < loadedAssemblies.Length; i++)
+            {
+                _imageConversionType = loadedAssemblies[i].GetType("UnityEngine.ImageConversion", false);
+                if (_imageConversionType != null)
+                {
+                    break;
+                }
+            }
+
+            _imageConversionLoadImage = FindImageConversionLoadImage(
+                _imageConversionType,
+                _texture2DType);
+        }
+
+        private static MethodInfo FindImageConversionLoadImage(Type imageConversionType, Type textureType)
+        {
+            if (imageConversionType == null || textureType == null)
+            {
+                return null;
+            }
+
+            var methods = imageConversionType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+            for (var i = 0; i < methods.Length; i++)
+            {
+                if (!string.Equals(methods[i].Name, "LoadImage", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var parameters = methods[i].GetParameters();
+                if (parameters.Length >= 2 &&
+                    parameters[0].ParameterType.IsAssignableFrom(textureType) &&
+                    parameters[1].ParameterType == typeof(byte[]))
+                {
+                    return methods[i];
+                }
+            }
+
+            return null;
         }
 
         public bool IsAvailable
@@ -2746,11 +3758,15 @@ namespace Stencil
                 : null;
         }
 
-        public object CreateReferenceObject(string name, ReferenceMeshData mesh, float opacity)
+        public object CreateReferenceObject(string name, ReferenceModel model)
         {
             if (!IsAvailable)
             {
                 throw new InvalidOperationException("Unity runtime is not available.");
+            }
+            if (model == null)
+            {
+                throw new ArgumentNullException("model");
             }
 
             var gameObject = Activator.CreateInstance(_gameObjectType, new object[] { name });
@@ -2759,20 +3775,35 @@ namespace Stencil
             var meshRenderer = _gameObjectAddComponent.Invoke(gameObject, new object[] { _meshRendererType });
 
             var unityMesh = Activator.CreateInstance(_meshType);
-            ApplyMeshData(unityMesh, mesh, true);
+            ApplyMeshData(unityMesh, model.Mesh, true);
 
             _meshFilterSharedMesh.SetValue(meshFilter, unityMesh, null);
 
-            var shader = _shaderFind.Invoke(null, new object[] { "Transparent/Diffuse" });
+            var shader = _shaderFind.Invoke(null, new object[] { "Standard" });
             if (shader == null)
             {
-                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
+                shader = _shaderFind.Invoke(null, new object[] { "Transparent/Diffuse" });
             }
 
-            var material = Activator.CreateInstance(_materialType, new object[] { shader });
-            var color = Activator.CreateInstance(_colorType, new object[] { 1f, 1f, 1f, opacity });
-            _materialColor.SetValue(material, color, null);
-            _meshRendererMaterial.SetValue(meshRenderer, material, null);
+            var materialCount = model.Mesh != null && model.Mesh.HasSubmeshes
+                ? model.Mesh.Submeshes.Length
+                : 1;
+            var materials = Array.CreateInstance(_materialType, materialCount);
+            for (var i = 0; i < materialCount; i++)
+            {
+                materials.SetValue(Activator.CreateInstance(_materialType, new object[] { shader }), i);
+            }
+
+            if (_meshRendererMaterials != null)
+            {
+                _meshRendererMaterials.SetValue(meshRenderer, materials, null);
+            }
+            else if (materialCount > 0)
+            {
+                _meshRendererMaterial.SetValue(meshRenderer, materials.GetValue(0), null);
+            }
+
+            ApplyModelMaterialState(meshRenderer, model);
 
             return gameObject;
         }
@@ -2803,9 +3834,15 @@ namespace Stencil
             var typedMesh = meshObj as Mesh;
             if (typedMesh != null)
             {
-                var triangles = typedMesh.triangles;
-                if (triangles != null && triangles.Length >= 3)
+                var submeshCount = Math.Max(typedMesh.subMeshCount, 1);
+                for (var submesh = 0; submesh < submeshCount; submesh++)
                 {
+                    var triangles = typedMesh.GetTriangles(submesh);
+                    if (triangles == null || triangles.Length < 3)
+                    {
+                        continue;
+                    }
+
                     for (var i = 0; i + 2 < triangles.Length; i += 3)
                     {
                         var tmp = triangles[i + 1];
@@ -2813,11 +3850,11 @@ namespace Stencil
                         triangles[i + 2] = tmp;
                     }
 
-                    typedMesh.triangles = triangles;
-                    typedMesh.RecalculateNormals();
-                    typedMesh.RecalculateBounds();
+                    typedMesh.SetTriangles(triangles, submesh);
                 }
 
+                typedMesh.RecalculateNormals();
+                typedMesh.RecalculateBounds();
                 return;
             }
 
@@ -2870,25 +3907,38 @@ namespace Stencil
                 return;
             }
 
-            var material = _meshRendererMaterial.GetValue(renderer, null);
-            if (material == null)
-            {
-                return;
-            }
-
             if (_materialSetInt == null)
             {
                 return;
             }
 
-            try
+            Array materials = null;
+            if (_meshRendererMaterials != null)
             {
-                // 0 = Off (double-sided), 2 = Back (single-sided, Unity default)
-                _materialSetInt.Invoke(material, new object[] { "_Cull", doubleSided ? 0 : 2 });
+                materials = _meshRendererMaterials.GetValue(renderer, null) as Array;
             }
-            catch (Exception)
+            if (materials == null || materials.Length == 0)
             {
-                // Shader may not support _Cull property; ignore.
+                var material = _meshRendererMaterial.GetValue(renderer, null);
+                if (material == null)
+                {
+                    return;
+                }
+                materials = Array.CreateInstance(_materialType, 1);
+                materials.SetValue(material, 0);
+            }
+
+            for (var i = 0; i < materials.Length; i++)
+            {
+                try
+                {
+                    // 0 = Off (double-sided), 2 = Back (single-sided, Unity default)
+                    _materialSetInt.Invoke(materials.GetValue(i), new object[] { "_Cull", doubleSided ? 0 : 2 });
+                }
+                catch (Exception)
+                {
+                    // Shader may not support _Cull property; ignore.
+                }
             }
         }
 
@@ -2982,7 +4032,7 @@ namespace Stencil
             return 1f;
         }
 
-        public void ApplyVisualMode(object gameObject, ReferenceModel model)
+        public void ApplyVisualMode(object gameObject, ReferenceModel model, bool windingFlipped)
         {
             if (gameObject == null || model == null || !IsAvailable)
             {
@@ -2997,8 +4047,7 @@ namespace Stencil
             }
 
             var mesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
-            var material = _meshRendererMaterial.GetValue(renderer, null);
-            if (mesh == null || material == null)
+            if (mesh == null)
             {
                 return;
             }
@@ -3010,6 +4059,10 @@ namespace Stencil
                 {
                     var restoreWatch = System.Diagnostics.Stopwatch.StartNew();
                     ApplyMeshData(mesh, model.Mesh, true);
+                    if (windingFlipped)
+                    {
+                        FlipMeshWinding(gameObject);
+                    }
                     restoreWatch.Stop();
                     DebugLog.Write(
                         "Slice restore model=" + model.Id +
@@ -3021,14 +4074,8 @@ namespace Stencil
 
                 _sliceCache.Remove(model.Id);
                 RemoveSliceOutline(model.Id);
-
-                if (model.DisplayMode == ReferenceDisplayMode.OuterShell)
-                {
-                    ApplyMaterialState(material, "Standard", model.TintColor.X, model.TintColor.Y, model.TintColor.Z, model.Opacity);
-                    return;
-                }
-
-                ApplyMaterialState(material, "Transparent/Diffuse", model.TintColor.X, model.TintColor.Y, model.TintColor.Z, model.Opacity);
+                ApplyModelMaterialState(renderer, model);
+                ApplyFeatureEdges(gameObject, model, model.Mesh);
                 return;
             }
 
@@ -3054,6 +4101,10 @@ namespace Stencil
                 cachedSlice = new SliceCacheEntry(sliceSignature, visibleMesh, outline.Item1, outline.Item2);
                 _sliceCache[model.Id] = cachedSlice;
                 ApplyMeshData(mesh, visibleMesh, true);
+                if (windingFlipped)
+                {
+                    FlipMeshWinding(gameObject);
+                }
                 applyMeshWatch.Stop();
 
                 sliceChanged = true;
@@ -3090,13 +4141,199 @@ namespace Stencil
                 ApplySliceOutline(gameObject, model, cachedSlice, true);
             }
 
-            if (model.DisplayMode == ReferenceDisplayMode.OuterShell)
+            ApplyModelMaterialState(renderer, model);
+            ApplyFeatureEdges(gameObject, model, cachedSlice != null ? cachedSlice.Mesh : null);
+        }
+
+        private void ApplyModelMaterialState(object renderer, ReferenceModel model)
+        {
+            if (renderer == null || model == null)
             {
-                ApplyMaterialState(material, "Standard", model.TintColor.X, model.TintColor.Y, model.TintColor.Z, model.Opacity);
                 return;
             }
 
-            ApplyMaterialState(material, "Transparent/Diffuse", model.TintColor.X, model.TintColor.Y, model.TintColor.Z, model.Opacity);
+            Array materials = null;
+            if (_meshRendererMaterials != null)
+            {
+                materials = _meshRendererMaterials.GetValue(renderer, null) as Array;
+            }
+
+            if (materials == null || materials.Length == 0)
+            {
+                var single = _meshRendererMaterial.GetValue(renderer, null);
+                if (single == null)
+                {
+                    return;
+                }
+
+                materials = Array.CreateInstance(_materialType, 1);
+                materials.SetValue(single, 0);
+            }
+
+            var isWireframe = model.DisplayMode == ReferenceDisplayMode.Wireframe;
+            var isTransparent = model.DisplayMode == ReferenceDisplayMode.Mixed;
+            SetRendererEnabled(renderer, !isWireframe || model.RenderTextures);
+            if (isWireframe && !model.RenderTextures)
+            {
+                // Pure feature-line mode: removing the surface renderer also removes
+                // its depth-only black layer, leaving every extracted edge visible.
+                return;
+            }
+
+            for (var i = 0; i < materials.Length; i++)
+            {
+                var material = materials.GetValue(i);
+                var materialName = model.Mesh != null &&
+                                   model.Mesh.HasSubmeshes &&
+                                   i < model.Mesh.Submeshes.Length
+                    ? model.Mesh.Submeshes[i].MaterialName
+                    : string.Empty;
+                var submesh = model.Mesh != null &&
+                              model.Mesh.HasSubmeshes &&
+                              i < model.Mesh.Submeshes.Length
+                    ? model.Mesh.Submeshes[i]
+                    : null;
+                var definition = FindMaterialDefinition(model.Materials, materialName);
+                var authoredOpacity = definition != null ? definition.Opacity : 1f;
+                // Outer shell disables only Stencil's global transparency. Authored
+                // MTL transparency (d/Tr), such as glass, remains part of the model.
+                var materialIsTransparent =
+                    isTransparent ||
+                    (model.DisplayMode == ReferenceDisplayMode.OuterShell &&
+                     authoredOpacity < 0.9999f);
+                // Preserve the original, proven Transparent/Diffuse path for every
+                // material that actually needs blending. Opaque shell materials keep
+                // Standard and depth writing, avoiding unnecessary sorting artifacts.
+                var shaderName = materialIsTransparent ? "Transparent/Diffuse" : "Standard";
+                var alpha = model.DisplayMode == ReferenceDisplayMode.OuterShell
+                    ? authoredOpacity
+                    : model.Opacity * model.TintColor.W * authoredOpacity;
+                var texturePath = submesh != null &&
+                                  !string.IsNullOrWhiteSpace(submesh.DiffuseTextureOverridePath)
+                    ? submesh.DiffuseTextureOverridePath
+                    : (definition != null ? definition.DiffuseTexturePath : null);
+                var texture = !isWireframe &&
+                              model.RenderTextures &&
+                              !string.IsNullOrWhiteSpace(texturePath)
+                    ? LoadTexture(texturePath)
+                    : null;
+
+                if (isWireframe)
+                {
+                    ApplyMaterialState(material, shaderName, 0f, 0f, 0f, alpha);
+                    SetMainTexture(material, null);
+                    ConfigureStandardMaterial(material, true);
+                    if (_materialSetInt != null)
+                    {
+                        // Invisible surface still writes depth so rear feature edges do
+                        // not bleed through the front of the model.
+                        _materialSetInt.Invoke(material, new object[] { "_ZWrite", 1 });
+                    }
+                    if (_materialRenderQueue != null)
+                    {
+                        _materialRenderQueue.SetValue(material, 1999, null);
+                    }
+                }
+                else if (texture != null)
+                {
+                    // Match the OBJ/MTL material model used by Blender: map_Kd is
+                    // multiplied by the material's authored Kd. The user's palette
+                    // remains a fallback only and never tints an image texture.
+                    var textureColor = definition != null &&
+                                       definition.HasExplicitDiffuseColor
+                        ? definition.DiffuseColor
+                        : Float3.One;
+                    ApplyMaterialState(
+                        material,
+                        shaderName,
+                        textureColor.X * _modelBrightness,
+                        textureColor.Y * _modelBrightness,
+                        textureColor.Z * _modelBrightness,
+                        alpha);
+                    // Changing shader can clear or remap material properties in Unity.
+                    // Bind _MainTex only after the final shader has been assigned.
+                    SetMainTexture(material, texture);
+                    if (materialIsTransparent)
+                    {
+                        UseShaderDefaultRenderQueue(material);
+                    }
+                    else
+                    {
+                        ConfigureStandardMaterial(material, false);
+                    }
+                }
+                else
+                {
+                    // Preserve authored MTL Kd colors for material-only components.
+                    // The palette is only the fallback for genuinely uncolored parts,
+                    // or for every part when texture rendering is disabled.
+                    var useAuthoredColor =
+                        model.RenderTextures &&
+                        definition != null &&
+                        definition.HasExplicitDiffuseColor;
+                    var surfaceColor = useAuthoredColor
+                        ? definition.DiffuseColor
+                        : new Float3(
+                            model.TintColor.X,
+                            model.TintColor.Y,
+                            model.TintColor.Z);
+                    ApplyMaterialState(
+                        material,
+                        shaderName,
+                        surfaceColor.X * _modelBrightness,
+                        surfaceColor.Y * _modelBrightness,
+                        surfaceColor.Z * _modelBrightness,
+                        alpha);
+                    SetMainTexture(material, null);
+                    if (materialIsTransparent)
+                    {
+                        UseShaderDefaultRenderQueue(material);
+                    }
+                    else
+                    {
+                        ConfigureStandardMaterial(material, false);
+                    }
+                }
+
+            }
+        }
+
+        private void SetRendererEnabled(object renderer, bool enabled)
+        {
+            if (renderer == null || _meshRendererEnabled == null)
+            {
+                return;
+            }
+
+            try
+            {
+                _meshRendererEnabled.SetValue(renderer, enabled, null);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not update reference surface visibility. " + ex.Message);
+            }
+        }
+
+        private static ReferenceMaterialDefinition FindMaterialDefinition(
+            ReferenceMaterialDefinition[] definitions,
+            string name)
+        {
+            if (definitions == null)
+            {
+                return null;
+            }
+
+            for (var i = 0; i < definitions.Length; i++)
+            {
+                if (definitions[i] != null &&
+                    string.Equals(definitions[i].Name, name ?? string.Empty, StringComparison.Ordinal))
+                {
+                    return definitions[i];
+                }
+            }
+
+            return null;
         }
 
         private void ApplyMaterialState(object material, string shaderName, float r, float g, float b, float a)
@@ -3124,10 +4361,182 @@ namespace Stencil
             }
         }
 
+        private void ConfigureStandardMaterial(object material, bool transparent)
+        {
+            if (material == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (_materialSetFloat != null)
+                {
+                    _materialSetFloat.Invoke(material, new object[] { "_Mode", transparent ? 2f : 0f });
+                }
+                if (_materialSetInt != null)
+                {
+                    // Standard shader blend modes: One=1, Zero=0,
+                    // SrcAlpha=5, OneMinusSrcAlpha=10.
+                    _materialSetInt.Invoke(material, new object[] { "_SrcBlend", transparent ? 5 : 1 });
+                    _materialSetInt.Invoke(material, new object[] { "_DstBlend", transparent ? 10 : 0 });
+                    _materialSetInt.Invoke(material, new object[] { "_ZWrite", transparent ? 0 : 1 });
+
+                    // Mixed winding is common in imported reference models. Rendering
+                    // both sides prevents entire parts or only half a model disappearing.
+                    _materialSetInt.Invoke(material, new object[] { "_Cull", 0 });
+                }
+                if (_materialSetOverrideTag != null)
+                {
+                    _materialSetOverrideTag.Invoke(
+                        material,
+                        new object[] { "RenderType", transparent ? "Transparent" : string.Empty });
+                }
+                if (_materialDisableKeyword != null)
+                {
+                    _materialDisableKeyword.Invoke(material, new object[] { "_ALPHATEST_ON" });
+                    _materialDisableKeyword.Invoke(material, new object[] { "_ALPHAPREMULTIPLY_ON" });
+                    if (!transparent)
+                    {
+                        _materialDisableKeyword.Invoke(material, new object[] { "_ALPHABLEND_ON" });
+                    }
+                }
+                if (transparent && _materialEnableKeyword != null)
+                {
+                    _materialEnableKeyword.Invoke(material, new object[] { "_ALPHABLEND_ON" });
+                }
+                if (_materialRenderQueue != null)
+                {
+                    _materialRenderQueue.SetValue(material, transparent ? 3000 : -1, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not configure double-sided reference material. " + ex.Message);
+            }
+        }
+
+        private void UseShaderDefaultRenderQueue(object material)
+        {
+            if (material == null || _materialRenderQueue == null)
+            {
+                return;
+            }
+
+            try
+            {
+                // -1 removes any explicit queue left by Standard/wireframe mode and
+                // lets Transparent/Diffuse use the exact shader-defined render state
+                // used by the pre-texture implementation.
+                _materialRenderQueue.SetValue(material, -1, null);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not restore transparent shader render queue. " + ex.Message);
+            }
+        }
+
+        private void SetMainTexture(object material, object texture)
+        {
+            if (material == null || _materialMainTexture == null)
+            {
+                return;
+            }
+
+            _materialMainTexture.SetValue(material, texture, null);
+        }
+
+        private object LoadTexture(string texturePath)
+        {
+            if (_texture2DType == null || string.IsNullOrWhiteSpace(texturePath))
+            {
+                return null;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(texturePath);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Invalid OBJ texture path: " + texturePath + ". " + ex.Message);
+                return null;
+            }
+
+            object cached;
+            if (_textureCache.TryGetValue(fullPath, out cached))
+            {
+                return cached;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                if (_missingTexturePaths.Add(fullPath))
+                {
+                    DebugLog.WriteWarning("OBJ diffuse texture not found: " + fullPath);
+                }
+                return null;
+            }
+
+            object texture = null;
+            try
+            {
+                texture = Activator.CreateInstance(_texture2DType, new object[] { 2, 2 });
+                var imageBytes = File.ReadAllBytes(fullPath);
+                object loadResult = null;
+                EnsureImageConversionLoader();
+                if (_textureLoadImage != null)
+                {
+                    loadResult = _textureLoadImage.Invoke(texture, new object[] { imageBytes });
+                }
+                else if (_imageConversionLoadImage != null)
+                {
+                    var parameters = _imageConversionLoadImage.GetParameters();
+                    loadResult = parameters.Length >= 3
+                        ? _imageConversionLoadImage.Invoke(null, new[] { texture, imageBytes, (object)false })
+                        : _imageConversionLoadImage.Invoke(null, new[] { texture, imageBytes });
+                }
+                else
+                {
+                    throw new MissingMethodException("Unity Texture2D.LoadImage/ImageConversion.LoadImage is unavailable.");
+                }
+
+                if (loadResult is bool && !(bool)loadResult)
+                {
+                    throw new InvalidDataException("Unity rejected the image data.");
+                }
+
+                _textureCache[fullPath] = texture;
+                DebugLog.Write("OBJ texture loaded: " + Path.GetFileName(fullPath));
+                return texture;
+            }
+            catch (Exception ex)
+            {
+                if (texture != null)
+                {
+                    Destroy(texture);
+                }
+                DebugLog.WriteWarning("Failed to load OBJ texture " + fullPath + ". " + ex.Message);
+                return null;
+            }
+        }
+
+        public void ClearTextureCache()
+        {
+            foreach (var texture in _textureCache.Values)
+            {
+                Destroy(texture);
+            }
+            _textureCache.Clear();
+            _missingTexturePaths.Clear();
+        }
+
         public void ForgetSliceCache(Guid modelId)
         {
             _sliceCache.Remove(modelId);
             _sliceInputMeshCache.Remove(modelId);
+            _featureEdgeCache.Remove(modelId);
 
             object outlineObject;
             if (_sliceOutlineObjects.TryGetValue(modelId, out outlineObject))
@@ -3135,6 +4544,8 @@ namespace Stencil
                 Destroy(outlineObject);
                 _sliceOutlineObjects.Remove(modelId);
             }
+
+            RemoveFeatureEdgeObject(modelId);
         }
 
         public void ClearDeferredNormalMeshes()
@@ -3183,9 +4594,10 @@ namespace Stencil
             }
             else
             {
-                ApplyGizmoRing(_selectionGizmoAxes[0], 0, axisLength, activeAxis == 0 || hoveredAxis == 0 ? activeWidth : width, xColor, updateGeometry);
-                ApplyGizmoRing(_selectionGizmoAxes[1], 1, axisLength, activeAxis == 1 || hoveredAxis == 1 ? activeWidth : width, yColor, updateGeometry);
-                ApplyGizmoRing(_selectionGizmoAxes[2], 2, axisLength, activeAxis == 2 || hoveredAxis == 2 ? activeWidth : width, zColor, updateGeometry);
+                var ringRadius = axisLength * RotationGizmoRadiusScale;
+                ApplyGizmoRing(_selectionGizmoAxes[0], 0, ringRadius, activeAxis == 0 || hoveredAxis == 0 ? activeWidth : width, xColor, updateGeometry);
+                ApplyGizmoRing(_selectionGizmoAxes[1], 1, ringRadius, activeAxis == 1 || hoveredAxis == 1 ? activeWidth : width, yColor, updateGeometry);
+                ApplyGizmoRing(_selectionGizmoAxes[2], 2, ringRadius, activeAxis == 2 || hoveredAxis == 2 ? activeWidth : width, zColor, updateGeometry);
             }
             ApplyGizmoCenter(_selectionGizmoCenter, centerRadius * 3f, new Float4(1f, 0.92f, 0.15f, 1f), updateGeometry);
             _lastGizmoAxisLength = axisLength;
@@ -3212,17 +4624,18 @@ namespace Stencil
             var worldEuler = worldRotation.eulerAngles;
 
             var updateGeometry = Math.Abs(axisLength - _lastGizmoAxisLength) > 0.001f || activeAxis != _lastGizmoActiveAxis || hoveredAxis != _lastGizmoHoveredAxis || _lastGizmoMode != 2;
+            // Slice plane position and rotation can change every drag frame even
+            // while the gizmo geometry itself is unchanged.
+            ApplyGizmoRootTransform(_selectionGizmoRoot, ToFloat3(worldPosition), ToFloat3(worldEuler));
 
             if (!updateGeometry)
             {
                 return;
             }
 
-            ApplyGizmoRootTransform(_selectionGizmoRoot, ToFloat3(worldPosition), ToFloat3(worldEuler));
-
             var width = Mathf.Clamp(axisLength * 0.025f, 0.025f, 0.12f);
             var activeWidth = width * 1.3f;
-            var ringRadius = axisLength * 0.58f;
+            var ringRadius = axisLength * SliceRotationGizmoRadiusScale;
             var normalLength = axisLength * 0.72f;
             var planeColor = planeA ? new Float4(1f, 0.2f, 0.72f, 1f) : new Float4(0.05f, 0.95f, 0.9f, 1f);
             var xColor = GetAxisDisplayColor(0, activeAxis, hoveredAxis, new Float4(1f, 0.45f, 0.05f, 1f));
@@ -4095,19 +5508,53 @@ namespace Stencil
 
                 typedMesh.Clear();
                 typedMesh.vertices = unityVertices;
-                typedMesh.triangles = mesh.Triangles ?? new int[0];
-
-                var shouldRecalculateNormalsDirect = !preferFastPath || mesh.Vertices.Length <= FastPathNormalLimitVertices;
-                if (shouldRecalculateNormalsDirect)
+                if (mesh.HasUVs)
                 {
-                    typedMesh.RecalculateNormals();
+                    var unityUVs = new Vector2[mesh.UVs.Length];
+                    for (var i = 0; i < mesh.UVs.Length; i++)
+                    {
+                        unityUVs[i] = new Vector2(mesh.UVs[i].X, mesh.UVs[i].Y);
+                    }
+                    typedMesh.uv = unityUVs;
+                }
+
+                if (mesh.HasNormals)
+                {
+                    var unityNormals = new Vector3[mesh.Normals.Length];
+                    for (var i = 0; i < mesh.Normals.Length; i++)
+                    {
+                        unityNormals[i] = new Vector3(mesh.Normals[i].X, mesh.Normals[i].Y, mesh.Normals[i].Z);
+                    }
+                    typedMesh.normals = unityNormals;
+                }
+
+                if (mesh.HasSubmeshes)
+                {
+                    typedMesh.subMeshCount = mesh.Submeshes.Length;
+                    for (var i = 0; i < mesh.Submeshes.Length; i++)
+                    {
+                        typedMesh.SetTriangles(mesh.Submeshes[i].Triangles, i);
+                    }
                 }
                 else
                 {
-                    DebugLog.Write(
-                        "Mesh fast path: skipped RecalculateNormals vertices=" + mesh.Vertices.Length +
-                        " triangles=" + (mesh.Triangles != null ? mesh.Triangles.Length / 3 : 0));
-                    EnqueueDeferredNormals(typedMesh);
+                    typedMesh.triangles = mesh.Triangles ?? new int[0];
+                }
+
+                if (!mesh.HasNormals)
+                {
+                    var shouldRecalculateNormalsDirect = !preferFastPath || mesh.Vertices.Length <= FastPathNormalLimitVertices;
+                    if (shouldRecalculateNormalsDirect)
+                    {
+                        typedMesh.RecalculateNormals();
+                    }
+                    else
+                    {
+                        DebugLog.Write(
+                            "Mesh fast path: skipped RecalculateNormals vertices=" + mesh.Vertices.Length +
+                            " triangles=" + (mesh.Triangles != null ? mesh.Triangles.Length / 3 : 0));
+                        EnqueueDeferredNormals(typedMesh);
+                    }
                 }
 
                 typedMesh.RecalculateBounds();
@@ -4135,15 +5582,54 @@ namespace Stencil
                 verticesArray.SetValue(unityVector, i);
             }
 
+            if (_meshClear != null)
+            {
+                _meshClear.Invoke(unityMesh, null);
+            }
             _meshVertices.SetValue(unityMesh, verticesArray, null);
-            _meshTriangles.SetValue(unityMesh, mesh.Triangles, null);
+            if (mesh.HasUVs && _meshUV != null && _vector2Type != null)
+            {
+                var uvArray = Array.CreateInstance(_vector2Type, mesh.UVs.Length);
+                for (var i = 0; i < mesh.UVs.Length; i++)
+                {
+                    uvArray.SetValue(
+                        Activator.CreateInstance(_vector2Type, new object[] { mesh.UVs[i].X, mesh.UVs[i].Y }),
+                        i);
+                }
+                _meshUV.SetValue(unityMesh, uvArray, null);
+            }
 
-            var shouldRecalculateNormals = !preferFastPath || mesh.Vertices.Length <= FastPathNormalLimitVertices;
+            if (mesh.HasNormals && _meshNormals != null)
+            {
+                var normalArray = Array.CreateInstance(_vector3Type, mesh.Normals.Length);
+                for (var i = 0; i < mesh.Normals.Length; i++)
+                {
+                    var normal = mesh.Normals[i];
+                    normalArray.SetValue(CreateVector3(normal.X, normal.Y, normal.Z), i);
+                }
+                _meshNormals.SetValue(unityMesh, normalArray, null);
+            }
+
+            if (mesh.HasSubmeshes && _meshSubMeshCount != null && _meshSetTriangles != null)
+            {
+                _meshSubMeshCount.SetValue(unityMesh, mesh.Submeshes.Length, null);
+                for (var i = 0; i < mesh.Submeshes.Length; i++)
+                {
+                    _meshSetTriangles.Invoke(unityMesh, new object[] { mesh.Submeshes[i].Triangles, i });
+                }
+            }
+            else
+            {
+                _meshTriangles.SetValue(unityMesh, mesh.Triangles, null);
+            }
+
+            var shouldRecalculateNormals = !mesh.HasNormals &&
+                                           (!preferFastPath || mesh.Vertices.Length <= FastPathNormalLimitVertices);
             if (_meshRecalculateNormals != null && shouldRecalculateNormals)
             {
                 _meshRecalculateNormals.Invoke(unityMesh, null);
             }
-            else if (_meshRecalculateNormals != null)
+            else if (_meshRecalculateNormals != null && !mesh.HasNormals)
             {
                 DebugLog.Write(
                     "Mesh fast path: skipped RecalculateNormals vertices=" + mesh.Vertices.Length +
@@ -4403,7 +5889,7 @@ namespace Stencil
 
             var resultVertices = new List<Vector3>(segmentCount * 4);
             var resultTriangles = new List<int>(segmentCount * 6);
-            var half = Math.Max(width, SliceOutlineThinThreshold) * 0.5f;
+            var worldHalf = Math.Max(width, SliceOutlineThinThreshold) * 0.5f;
 
             for (var i = 0; i + 1 < indices.Length; i += 2)
             {
@@ -4429,11 +5915,21 @@ namespace Stencil
                 }
 
                 side.Normalize();
-                side *= half;
+                var localHalf = worldHalf;
+                if (model != null)
+                {
+                    var scale = model.Transform.Scale;
+                    var scaleAlongSide = Mathf.Sqrt(
+                        (side.x * scale.X) * (side.x * scale.X) +
+                        (side.y * scale.Y) * (side.y * scale.Y) +
+                        (side.z * scale.Z) * (side.z * scale.Z));
+                    localHalf = worldHalf / Mathf.Max(scaleAlongSide, 0.000001f);
+                }
+                side *= localHalf;
                 var removedDirection = GetOutlineRemovedDirection(model, a, b);
                 if (removedDirection.sqrMagnitude > 1e-12f)
                 {
-                    var bias = removedDirection.normalized * Mathf.Max(half * 0.35f, 0.00005f);
+                    var bias = removedDirection.normalized * Mathf.Max(localHalf * 0.35f, 0.00005f);
                     a += bias;
                     b += bias;
                 }
@@ -4595,6 +6091,351 @@ namespace Stencil
             _sliceOutlineObjects.Remove(modelId);
         }
 
+        private void ApplyFeatureEdges(object parentObject, ReferenceModel model, ReferenceMeshData source)
+        {
+            if (model == null || model.DisplayMode != ReferenceDisplayMode.Wireframe)
+            {
+                if (model != null)
+                {
+                    RemoveFeatureEdgeObject(model.Id);
+                }
+                return;
+            }
+
+            if (parentObject == null || source == null || !source.HasGeometry)
+            {
+                RemoveFeatureEdgeObject(model.Id);
+                return;
+            }
+
+            FeatureEdgeCacheEntry cache;
+            var geometryChanged = !_featureEdgeCache.TryGetValue(model.Id, out cache) ||
+                                  !ReferenceEquals(cache.Source, source);
+            if (geometryChanged)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var edges = BuildFeatureEdgeData(source);
+                cache = new FeatureEdgeCacheEntry(source, edges.Item1, edges.Item2);
+                _featureEdgeCache[model.Id] = cache;
+                watch.Stop();
+                DebugLog.Write(
+                    "Feature edges rebuilt model=" + model.Id +
+                    " segments=" + (cache.Indices.Length / 2) +
+                    " ms=" + watch.ElapsedMilliseconds);
+            }
+
+            if (cache.Indices.Length < 2)
+            {
+                RemoveFeatureEdgeObject(model.Id);
+                return;
+            }
+
+            object edgeObject;
+            var objectCreated = false;
+            if (!_featureEdgeObjects.TryGetValue(model.Id, out edgeObject) || edgeObject == null)
+            {
+                edgeObject = CreateFeatureEdgeObject(parentObject, model.Id);
+                if (edgeObject == null)
+                {
+                    return;
+                }
+
+                _featureEdgeObjects[model.Id] = edgeObject;
+                objectCreated = true;
+            }
+
+            var meshFilter = _gameObjectGetComponent.Invoke(edgeObject, new object[] { _meshFilterType });
+            var renderer = _gameObjectGetComponent.Invoke(edgeObject, new object[] { _meshRendererType });
+            if (meshFilter == null)
+            {
+                return;
+            }
+
+            if (renderer != null)
+            {
+                var material = _meshRendererMaterial.GetValue(renderer, null);
+                ConfigureFeatureEdgeMaterial(material);
+                ApplyMaterialColor(
+                    material,
+                    model.TintColor.X,
+                    model.TintColor.Y,
+                    model.TintColor.Z,
+                    1f);
+            }
+
+            if (objectCreated || geometryChanged)
+            {
+                var edgeMesh = _meshFilterSharedMesh.GetValue(meshFilter, null);
+                if (edgeMesh == null)
+                {
+                    edgeMesh = Activator.CreateInstance(_meshType);
+                    _meshFilterSharedMesh.SetValue(meshFilter, edgeMesh, null);
+                }
+                ApplyLineMeshData(edgeMesh, cache.Vertices, cache.Indices, 0f, null);
+            }
+        }
+
+        private object CreateFeatureEdgeObject(object parentObject, Guid modelId)
+        {
+            if (parentObject == null || !IsAvailable || _shaderFind == null)
+            {
+                return null;
+            }
+
+            var edgeObject = Activator.CreateInstance(
+                _gameObjectType,
+                new object[] { "Stencil-FeatureEdges-" + modelId });
+            var meshFilter = _gameObjectAddComponent.Invoke(edgeObject, new object[] { _meshFilterType });
+            var meshRenderer = _gameObjectAddComponent.Invoke(edgeObject, new object[] { _meshRendererType });
+            if (meshFilter == null || meshRenderer == null)
+            {
+                Destroy(edgeObject);
+                return null;
+            }
+
+            var edgeMesh = Activator.CreateInstance(_meshType);
+            _meshFilterSharedMesh.SetValue(meshFilter, edgeMesh, null);
+
+            var shader = _shaderFind.Invoke(null, new object[] { "Unlit/Color" });
+            if (shader == null)
+            {
+                shader = _shaderFind.Invoke(null, new object[] { "Legacy Shaders/Particles/Additive" });
+            }
+            if (shader == null)
+            {
+                shader = _shaderFind.Invoke(null, new object[] { "Standard" });
+            }
+            if (shader == null)
+            {
+                Destroy(edgeObject);
+                return null;
+            }
+
+            var material = Activator.CreateInstance(_materialType, new object[] { shader });
+            ConfigureFeatureEdgeMaterial(material);
+            _meshRendererMaterial.SetValue(meshRenderer, material, null);
+            if (_meshRendererSortingOrder != null)
+            {
+                _meshRendererSortingOrder.SetValue(meshRenderer, 20, null);
+            }
+
+            AttachChildToParent(edgeObject, parentObject);
+            return edgeObject;
+        }
+
+        private void ConfigureFeatureEdgeMaterial(object material)
+        {
+            ConfigureOutlineMaterialDoubleSided(material);
+            if (material == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (_materialSetInt != null)
+                {
+                    // Unity CompareFunction.LessEqual = 4. The invisible model
+                    // surface wrote depth first, hiding feature edges on the rear.
+                    _materialSetInt.Invoke(material, new object[] { "_ZTest", 4 });
+                    _materialSetInt.Invoke(material, new object[] { "_ZWrite", 0 });
+                }
+                if (_materialSetFloat != null)
+                {
+                    _materialSetFloat.Invoke(material, new object[] { "_OffsetFactor", -1f });
+                    _materialSetFloat.Invoke(material, new object[] { "_OffsetUnits", -1f });
+                }
+                if (_materialRenderQueue != null)
+                {
+                    _materialRenderQueue.SetValue(material, 3001, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not configure feature-edge material. " + ex.Message);
+            }
+        }
+
+        private void RemoveFeatureEdgeObject(Guid modelId)
+        {
+            object edgeObject;
+            if (!_featureEdgeObjects.TryGetValue(modelId, out edgeObject))
+            {
+                return;
+            }
+
+            Destroy(edgeObject);
+            _featureEdgeObjects.Remove(modelId);
+        }
+
+        private static Tuple<Float3[], int[]> BuildFeatureEdgeData(ReferenceMeshData source)
+        {
+            if (source == null || source.Vertices == null || source.Vertices.Length == 0)
+            {
+                return new Tuple<Float3[], int[]>(new Float3[0], new int[0]);
+            }
+
+            var edges = new Dictionary<FeatureEdgeKey, FeatureEdgeInfo>();
+            if (source.HasSubmeshes)
+            {
+                for (var materialIndex = 0; materialIndex < source.Submeshes.Length; materialIndex++)
+                {
+                    AddFeatureTriangles(
+                        source.Vertices,
+                        source.HasNormals ? source.Normals : null,
+                        source.Submeshes[materialIndex].Triangles,
+                        edges);
+                }
+            }
+            else
+            {
+                AddFeatureTriangles(
+                    source.Vertices,
+                    source.HasNormals ? source.Normals : null,
+                    source.Triangles,
+                    edges);
+            }
+
+            var vertices = new List<Float3>();
+            var indices = new List<int>();
+            foreach (var pair in edges)
+            {
+                var edge = pair.Value;
+                if (edge.FaceCount == 2 && !edge.IsSharp)
+                {
+                    continue;
+                }
+
+                if (indices.Count / 2 >= FeatureEdgeMaxSegments)
+                {
+                    DebugLog.WriteWarning(
+                        "Feature-edge output capped at " + FeatureEdgeMaxSegments + " segments.");
+                    break;
+                }
+
+                var baseIndex = vertices.Count;
+                vertices.Add(edge.A);
+                vertices.Add(edge.B);
+                indices.Add(baseIndex);
+                indices.Add(baseIndex + 1);
+            }
+
+            return new Tuple<Float3[], int[]>(vertices.ToArray(), indices.ToArray());
+        }
+
+        private static void AddFeatureTriangles(
+            Float3[] vertices,
+            Float3[] normals,
+            int[] triangles,
+            Dictionary<FeatureEdgeKey, FeatureEdgeInfo> edges)
+        {
+            if (vertices == null || triangles == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i + 2 < triangles.Length; i += 3)
+            {
+                var ai = triangles[i];
+                var bi = triangles[i + 1];
+                var ci = triangles[i + 2];
+                if (ai < 0 || bi < 0 || ci < 0 ||
+                    ai >= vertices.Length || bi >= vertices.Length || ci >= vertices.Length)
+                {
+                    continue;
+                }
+
+                var a = vertices[ai];
+                var b = vertices[bi];
+                var c = vertices[ci];
+                var ab = new Vector3(b.X - a.X, b.Y - a.Y, b.Z - a.Z);
+                var ac = new Vector3(c.X - a.X, c.Y - a.Y, c.Z - a.Z);
+                var normal = Vector3.Cross(ab, ac);
+                if (normal.sqrMagnitude < 1e-12f)
+                {
+                    continue;
+                }
+                normal.Normalize();
+
+                AddFeatureEdge(
+                    a,
+                    b,
+                    normal,
+                    GetFeatureEdgeShadingNormal(normals, ai, bi, normal),
+                    edges);
+                AddFeatureEdge(
+                    b,
+                    c,
+                    normal,
+                    GetFeatureEdgeShadingNormal(normals, bi, ci, normal),
+                    edges);
+                AddFeatureEdge(
+                    c,
+                    a,
+                    normal,
+                    GetFeatureEdgeShadingNormal(normals, ci, ai, normal),
+                    edges);
+            }
+        }
+
+        private static Vector3 GetFeatureEdgeShadingNormal(
+            Float3[] normals,
+            int aIndex,
+            int bIndex,
+            Vector3 fallback)
+        {
+            if (normals == null ||
+                aIndex < 0 ||
+                bIndex < 0 ||
+                aIndex >= normals.Length ||
+                bIndex >= normals.Length)
+            {
+                return fallback;
+            }
+
+            var a = normals[aIndex];
+            var b = normals[bIndex];
+            var result = new Vector3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+            if (result.sqrMagnitude < 1e-12f)
+            {
+                return fallback;
+            }
+
+            result.Normalize();
+            return result;
+        }
+
+        private static void AddFeatureEdge(
+            Float3 a,
+            Float3 b,
+            Vector3 faceNormal,
+            Vector3 shadingNormal,
+            Dictionary<FeatureEdgeKey, FeatureEdgeInfo> edges)
+        {
+            var key = new FeatureEdgeKey(a, b);
+            FeatureEdgeInfo edge;
+            if (!edges.TryGetValue(key, out edge))
+            {
+                edges.Add(key, new FeatureEdgeInfo(a, b, faceNormal, shadingNormal));
+                return;
+            }
+
+            edge.FaceCount++;
+            // Absolute dot makes the test independent of inconsistent OBJ winding.
+            edge.IsSharp |= Math.Abs(Vector3.Dot(edge.FirstNormal, faceNormal)) <
+                            FeatureEdgeSharpDotThreshold ||
+                            Math.Abs(Vector3.Dot(edge.FirstShadingNormal, shadingNormal)) <
+                            FeatureEdgeNormalSplitDotThreshold;
+        }
+
+        private static int CompareFeatureVertexKeys(FeatureVertexKey a, FeatureVertexKey b)
+        {
+            if (a.X != b.X) return a.X < b.X ? -1 : 1;
+            if (a.Y != b.Y) return a.Y < b.Y ? -1 : 1;
+            if (a.Z != b.Z) return a.Z < b.Z ? -1 : 1;
+            return 0;
+        }
+
         private static Tuple<Float3[], int[]> BuildSliceOutlineData(ReferenceMeshData sourceMesh, ReferenceModel model)
         {
             if (sourceMesh == null || sourceMesh.Vertices == null || sourceMesh.Triangles == null || sourceMesh.Triangles.Length < 3)
@@ -4732,6 +6573,13 @@ namespace Stencil
             return dx * dx + dy * dy + dz * dz;
         }
 
+        private struct SliceVertex
+        {
+            public Float3 Position;
+            public Float2 UV;
+            public Float3 Normal;
+        }
+
         private static ReferenceMeshData BuildSlicedMesh(ReferenceModel model, ReferenceMeshData sourceMesh)
         {
             var source = sourceMesh ?? model.Mesh;
@@ -4740,11 +6588,65 @@ namespace Stencil
                 return source ?? new ReferenceMeshData(new Float3[0], new int[0]);
             }
 
-            var sourceVertices = source.Vertices;
-            var sourceTriangles = source.Triangles;
-            var resultVertices = new List<Float3>(sourceTriangles.Length);
-            var resultTriangles = new List<int>(sourceTriangles.Length);
+            var resultVertices = new List<Float3>(source.Triangles.Length);
+            var resultUVs = source.HasUVs ? new List<Float2>(source.Triangles.Length) : null;
+            var resultNormals = source.HasNormals ? new List<Float3>(source.Triangles.Length) : null;
+            var resultTriangles = new List<int>(source.Triangles.Length);
+            ReferenceSubmeshData[] resultSubmeshes = null;
 
+            if (source.HasSubmeshes)
+            {
+                resultSubmeshes = new ReferenceSubmeshData[source.Submeshes.Length];
+                for (var submeshIndex = 0; submeshIndex < source.Submeshes.Length; submeshIndex++)
+                {
+                    var materialTriangles = new List<int>(source.Submeshes[submeshIndex].Triangles.Length);
+                    SliceTriangleSet(
+                        model,
+                        source,
+                        source.Submeshes[submeshIndex].Triangles,
+                        resultVertices,
+                        resultUVs,
+                        resultNormals,
+                        resultTriangles,
+                        materialTriangles);
+                    resultSubmeshes[submeshIndex] = new ReferenceSubmeshData(
+                        source.Submeshes[submeshIndex].MaterialName,
+                        materialTriangles.ToArray(),
+                        source.Submeshes[submeshIndex].ComponentNames,
+                        source.Submeshes[submeshIndex].DiffuseTextureOverridePath);
+                }
+            }
+            else
+            {
+                SliceTriangleSet(
+                    model,
+                    source,
+                    source.Triangles,
+                    resultVertices,
+                    resultUVs,
+                    resultNormals,
+                    resultTriangles,
+                    null);
+            }
+
+            return new ReferenceMeshData(
+                resultVertices.ToArray(),
+                resultTriangles.ToArray(),
+                resultUVs != null ? resultUVs.ToArray() : null,
+                resultNormals != null ? resultNormals.ToArray() : null,
+                resultSubmeshes);
+        }
+
+        private static void SliceTriangleSet(
+            ReferenceModel model,
+            ReferenceMeshData source,
+            int[] sourceTriangles,
+            IList<Float3> resultVertices,
+            IList<Float2> resultUVs,
+            IList<Float3> resultNormals,
+            IList<int> resultTriangles,
+            IList<int> materialTriangles)
+        {
             var n1 = RotateVector(new Float3(1f, 0f, 0f), model.SlicePlane1RotationEuler);
             var p1 = model.SlicePlane1Position;
             var n2 = RotateVector(new Float3(1f, 0f, 0f), model.SlicePlane2RotationEuler);
@@ -4752,37 +6654,45 @@ namespace Stencil
 
             for (var i = 0; i + 2 < sourceTriangles.Length; i += 3)
             {
-                var v1 = sourceVertices[sourceTriangles[i]];
-                var v2 = sourceVertices[sourceTriangles[i + 1]];
-                var v3 = sourceVertices[sourceTriangles[i + 2]];
+                var v1 = ReadSliceVertex(source, sourceTriangles[i]);
+                var v2 = ReadSliceVertex(source, sourceTriangles[i + 1]);
+                var v3 = ReadSliceVertex(source, sourceTriangles[i + 2]);
 
                 if (model.SliceMode == ReferenceSliceMode.OneSide)
                 {
-                    var d1 = SignedDistance(v1, p1, n1);
-                    var d2 = SignedDistance(v2, p1, n1);
-                    var d3 = SignedDistance(v3, p1, n1);
+                    var d1 = SignedDistance(v1.Position, p1, n1);
+                    var d2 = SignedDistance(v2.Position, p1, n1);
+                    var d3 = SignedDistance(v3.Position, p1, n1);
                     var keepPositive = model.SliceSide == ReferenceSliceSide.Positive;
                     var inside1 = keepPositive ? d1 >= -SliceEpsilon : d1 <= SliceEpsilon;
                     var inside2 = keepPositive ? d2 >= -SliceEpsilon : d2 <= SliceEpsilon;
                     var inside3 = keepPositive ? d3 >= -SliceEpsilon : d3 <= SliceEpsilon;
                     if (inside1 && inside2 && inside3)
                     {
-                        AppendTriangle(v1, v2, v3, resultVertices, resultTriangles);
+                        AppendSliceTriangle(
+                            v1, v2, v3,
+                            resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
                         continue;
                     }
-                    if (!inside1 && !inside2 && !inside3) continue;
-                    var polygon = new List<Float3>(3) { v1, v2, v3 };
-                    polygon = ClipPolygonToHalfSpace(polygon, p1, n1, keepPositive);
-                    AppendPolygon(polygon, resultVertices, resultTriangles);
+                    if (!inside1 && !inside2 && !inside3)
+                    {
+                        continue;
+                    }
+
+                    var polygon = new List<SliceVertex>(3) { v1, v2, v3 };
+                    polygon = ClipSlicePolygonToHalfSpace(polygon, p1, n1, keepPositive);
+                    AppendSlicePolygon(
+                        polygon,
+                        resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
                     continue;
                 }
 
-                var d11 = SignedDistance(v1, p1, n1);
-                var d12 = SignedDistance(v2, p1, n1);
-                var d13 = SignedDistance(v3, p1, n1);
-                var d21 = SignedDistance(v1, p2, n2);
-                var d22 = SignedDistance(v2, p2, n2);
-                var d23 = SignedDistance(v3, p2, n2);
+                var d11 = SignedDistance(v1.Position, p1, n1);
+                var d12 = SignedDistance(v2.Position, p1, n1);
+                var d13 = SignedDistance(v3.Position, p1, n1);
+                var d21 = SignedDistance(v1.Position, p2, n2);
+                var d22 = SignedDistance(v2.Position, p2, n2);
+                var d23 = SignedDistance(v3.Position, p2, n2);
 
                 if (model.SliceSide == ReferenceSliceSide.Positive)
                 {
@@ -4790,15 +6700,23 @@ namespace Stencil
                                     d21 >= -SliceEpsilon && d22 >= -SliceEpsilon && d23 >= -SliceEpsilon;
                     if (allInside)
                     {
-                        AppendTriangle(v1, v2, v3, resultVertices, resultTriangles);
+                        AppendSliceTriangle(
+                            v1, v2, v3,
+                            resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
                         continue;
                     }
                     if ((d11 < -SliceEpsilon && d12 < -SliceEpsilon && d13 < -SliceEpsilon) ||
-                        (d21 < -SliceEpsilon && d22 < -SliceEpsilon && d23 < -SliceEpsilon)) continue;
-                    var polygon = new List<Float3>(3) { v1, v2, v3 };
-                    polygon = ClipPolygonToHalfSpace(polygon, p1, n1, true);
-                    polygon = ClipPolygonToHalfSpace(polygon, p2, n2, true);
-                    AppendPolygon(polygon, resultVertices, resultTriangles);
+                        (d21 < -SliceEpsilon && d22 < -SliceEpsilon && d23 < -SliceEpsilon))
+                    {
+                        continue;
+                    }
+
+                    var polygon = new List<SliceVertex>(3) { v1, v2, v3 };
+                    polygon = ClipSlicePolygonToHalfSpace(polygon, p1, n1, true);
+                    polygon = ClipSlicePolygonToHalfSpace(polygon, p2, n2, true);
+                    AppendSlicePolygon(
+                        polygon,
+                        resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
                     continue;
                 }
 
@@ -4807,19 +6725,33 @@ namespace Stencil
 
                 if (outsidePlane1 || outsidePlane2)
                 {
-                    AppendTriangle(v1, v2, v3, resultVertices, resultTriangles);
+                    AppendSliceTriangle(
+                        v1, v2, v3,
+                        resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
                     continue;
                 }
 
-                var sourcePolygon = new List<Float3>(3) { v1, v2, v3 };
-                var polygonA = ClipPolygonToHalfSpace(sourcePolygon, p1, n1, false);
-                var polygonB = ClipPolygonToHalfSpace(sourcePolygon, p1, n1, true);
-                polygonB = ClipPolygonToHalfSpace(polygonB, p2, n2, false);
-                AppendPolygon(polygonA, resultVertices, resultTriangles);
-                AppendPolygon(polygonB, resultVertices, resultTriangles);
+                var sourcePolygon = new List<SliceVertex>(3) { v1, v2, v3 };
+                var polygonA = ClipSlicePolygonToHalfSpace(sourcePolygon, p1, n1, false);
+                var polygonB = ClipSlicePolygonToHalfSpace(sourcePolygon, p1, n1, true);
+                polygonB = ClipSlicePolygonToHalfSpace(polygonB, p2, n2, false);
+                AppendSlicePolygon(
+                    polygonA,
+                    resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
+                AppendSlicePolygon(
+                    polygonB,
+                    resultVertices, resultUVs, resultNormals, resultTriangles, materialTriangles);
             }
+        }
 
-            return new ReferenceMeshData(resultVertices.ToArray(), resultTriangles.ToArray());
+        private static SliceVertex ReadSliceVertex(ReferenceMeshData source, int index)
+        {
+            return new SliceVertex
+            {
+                Position = source.Vertices[index],
+                UV = source.HasUVs ? source.UVs[index] : new Float2(0f, 0f),
+                Normal = source.HasNormals ? source.Normals[index] : Float3.Zero
+            };
         }
 
         private static float SignedDistance(Float3 vertex, Float3 planePoint, Float3 planeNormal)
@@ -4829,36 +6761,40 @@ namespace Stencil
                    (vertex.Z - planePoint.Z) * planeNormal.Z;
         }
 
-        private static List<Float3> ClipPolygonToHalfSpace(IList<Float3> polygon, Float3 planePoint, Float3 planeNormal, bool keepPositive)
+        private static List<SliceVertex> ClipSlicePolygonToHalfSpace(
+            IList<SliceVertex> polygon,
+            Float3 planePoint,
+            Float3 planeNormal,
+            bool keepPositive)
         {
-            var result = new List<Float3>();
+            var result = new List<SliceVertex>();
             if (polygon == null || polygon.Count == 0)
             {
                 return result;
             }
 
             var previous = polygon[polygon.Count - 1];
-            var previousDistance = Dot(Subtract(previous, planePoint), planeNormal);
+            var previousDistance = Dot(Subtract(previous.Position, planePoint), planeNormal);
             var previousInside = keepPositive ? previousDistance >= -SliceEpsilon : previousDistance <= SliceEpsilon;
 
             for (var i = 0; i < polygon.Count; i++)
             {
                 var current = polygon[i];
-                var currentDistance = Dot(Subtract(current, planePoint), planeNormal);
+                var currentDistance = Dot(Subtract(current.Position, planePoint), planeNormal);
                 var currentInside = keepPositive ? currentDistance >= -SliceEpsilon : currentDistance <= SliceEpsilon;
 
                 if (currentInside)
                 {
                     if (!previousInside)
                     {
-                        result.Add(Interpolate(previous, current, previousDistance, currentDistance));
+                        result.Add(InterpolateSliceVertex(previous, current, previousDistance, currentDistance));
                     }
 
                     result.Add(current);
                 }
                 else if (previousInside)
                 {
-                    result.Add(Interpolate(previous, current, previousDistance, currentDistance));
+                    result.Add(InterpolateSliceVertex(previous, current, previousDistance, currentDistance));
                 }
 
                 previous = current;
@@ -4867,6 +6803,53 @@ namespace Stencil
             }
 
             return result;
+        }
+
+        private static SliceVertex InterpolateSliceVertex(
+            SliceVertex a,
+            SliceVertex b,
+            float distanceA,
+            float distanceB)
+        {
+            var delta = distanceA - distanceB;
+            if (Math.Abs(delta) < 1e-8f)
+            {
+                return a;
+            }
+
+            var t = distanceA / delta;
+            var normal = new Float3(
+                a.Normal.X + (b.Normal.X - a.Normal.X) * t,
+                a.Normal.Y + (b.Normal.Y - a.Normal.Y) * t,
+                a.Normal.Z + (b.Normal.Z - a.Normal.Z) * t);
+            normal = NormalizeFloat3(normal);
+
+            return new SliceVertex
+            {
+                Position = new Float3(
+                    a.Position.X + (b.Position.X - a.Position.X) * t,
+                    a.Position.Y + (b.Position.Y - a.Position.Y) * t,
+                    a.Position.Z + (b.Position.Z - a.Position.Z) * t),
+                UV = new Float2(
+                    a.UV.X + (b.UV.X - a.UV.X) * t,
+                    a.UV.Y + (b.UV.Y - a.UV.Y) * t),
+                Normal = normal
+            };
+        }
+
+        private static Float3 NormalizeFloat3(Float3 value)
+        {
+            var lengthSquared = value.X * value.X + value.Y * value.Y + value.Z * value.Z;
+            if (lengthSquared < 1e-12f)
+            {
+                return Float3.Zero;
+            }
+
+            var inverseLength = 1f / (float)Math.Sqrt(lengthSquared);
+            return new Float3(
+                value.X * inverseLength,
+                value.Y * inverseLength,
+                value.Z * inverseLength);
         }
 
         private static Float3 Interpolate(Float3 a, Float3 b, float distanceA, float distanceB)
@@ -4884,17 +6867,44 @@ namespace Stencil
                 a.Z + (b.Z - a.Z) * t);
         }
 
-        private static void AppendTriangle(Float3 a, Float3 b, Float3 c, IList<Float3> vertices, IList<int> triangles)
+        private static void AppendSliceTriangle(
+            SliceVertex a,
+            SliceVertex b,
+            SliceVertex c,
+            IList<Float3> vertices,
+            IList<Float2> uvs,
+            IList<Float3> normals,
+            IList<int> triangles,
+            IList<int> materialTriangles)
         {
-            vertices.Add(a);
-            triangles.Add(vertices.Count - 1);
-            vertices.Add(b);
-            triangles.Add(vertices.Count - 1);
-            vertices.Add(c);
-            triangles.Add(vertices.Count - 1);
+            AppendSliceVertex(a, vertices, uvs, normals, triangles, materialTriangles);
+            AppendSliceVertex(b, vertices, uvs, normals, triangles, materialTriangles);
+            AppendSliceVertex(c, vertices, uvs, normals, triangles, materialTriangles);
         }
 
-        private static void AppendPolygon(IList<Float3> polygon, IList<Float3> vertices, IList<int> triangles)
+        private static void AppendSliceVertex(
+            SliceVertex vertex,
+            IList<Float3> vertices,
+            IList<Float2> uvs,
+            IList<Float3> normals,
+            IList<int> triangles,
+            IList<int> materialTriangles)
+        {
+            vertices.Add(vertex.Position);
+            if (uvs != null) uvs.Add(vertex.UV);
+            if (normals != null) normals.Add(vertex.Normal);
+            var index = vertices.Count - 1;
+            triangles.Add(index);
+            if (materialTriangles != null) materialTriangles.Add(index);
+        }
+
+        private static void AppendSlicePolygon(
+            IList<SliceVertex> polygon,
+            IList<Float3> vertices,
+            IList<Float2> uvs,
+            IList<Float3> normals,
+            IList<int> triangles,
+            IList<int> materialTriangles)
         {
             if (polygon == null || polygon.Count < 3)
             {
@@ -4904,7 +6914,9 @@ namespace Stencil
             var baseIndex = vertices.Count;
             for (var i = 0; i < polygon.Count; i++)
             {
-                vertices.Add(polygon[i]);
+                vertices.Add(polygon[i].Position);
+                if (uvs != null) uvs.Add(polygon[i].UV);
+                if (normals != null) normals.Add(polygon[i].Normal);
             }
 
             for (var i = 1; i + 1 < polygon.Count; i++)
@@ -4912,6 +6924,12 @@ namespace Stencil
                 triangles.Add(baseIndex);
                 triangles.Add(baseIndex + i);
                 triangles.Add(baseIndex + i + 1);
+                if (materialTriangles != null)
+                {
+                    materialTriangles.Add(baseIndex);
+                    materialTriangles.Add(baseIndex + i);
+                    materialTriangles.Add(baseIndex + i + 1);
+                }
             }
         }
 

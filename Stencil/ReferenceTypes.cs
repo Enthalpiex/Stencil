@@ -14,7 +14,8 @@ namespace Stencil
     public enum ReferenceDisplayMode
     {
         OuterShell,
-        Mixed
+        Mixed,
+        Wireframe
     }
 
     public enum ReferenceSliceMode
@@ -91,13 +92,32 @@ namespace Stencil
     {
         public string Name { get; private set; }
         public Float3 DiffuseColor { get; private set; }
+        public bool HasExplicitDiffuseColor { get; private set; }
         public string DiffuseTexturePath { get; private set; }
+        public float Opacity { get; private set; }
 
         public ReferenceMaterialDefinition(string name, Float3 diffuseColor, string diffuseTexturePath)
+            : this(name, diffuseColor, true, diffuseTexturePath, 1f)
+        {
+        }
+
+        public ReferenceMaterialDefinition(string name, Float3 diffuseColor, string diffuseTexturePath, float opacity)
+            : this(name, diffuseColor, true, diffuseTexturePath, opacity)
+        {
+        }
+
+        public ReferenceMaterialDefinition(
+            string name,
+            Float3 diffuseColor,
+            bool hasExplicitDiffuseColor,
+            string diffuseTexturePath,
+            float opacity)
         {
             Name = name ?? string.Empty;
             DiffuseColor = diffuseColor;
+            HasExplicitDiffuseColor = hasExplicitDiffuseColor;
             DiffuseTexturePath = diffuseTexturePath;
+            Opacity = opacity < 0f ? 0f : (opacity > 1f ? 1f : opacity);
         }
     }
 
@@ -105,11 +125,24 @@ namespace Stencil
     {
         public string MaterialName { get; private set; }
         public int[] Triangles { get; private set; }
+        public string[] ComponentNames { get; private set; }
+        public string DiffuseTextureOverridePath { get; private set; }
 
         public ReferenceSubmeshData(string materialName, int[] triangles)
+            : this(materialName, triangles, null, null)
+        {
+        }
+
+        public ReferenceSubmeshData(
+            string materialName,
+            int[] triangles,
+            string[] componentNames,
+            string diffuseTextureOverridePath)
         {
             MaterialName = materialName ?? string.Empty;
             Triangles = triangles ?? new int[0];
+            ComponentNames = componentNames ?? new string[0];
+            DiffuseTextureOverridePath = diffuseTextureOverridePath;
         }
     }
 

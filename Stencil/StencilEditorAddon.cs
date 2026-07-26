@@ -46,7 +46,7 @@ namespace Stencil
         private Texture2D _colorWheelTexture;
 
         private const float OpacityStep = 0.05f;
-        private const float ScaleStep = 0.001f;
+        private const float ScaleStep = 0.000001f;
         private const float SlicePositionStep = 1f;
         private const float SliceRotationStep = 15f;
 
@@ -64,6 +64,7 @@ namespace Stencil
 
         private float _uiScale;
         private string _uiScaleInput;
+        private float _modelBrightness;
         private bool _stylesDirty;
 
         private string _sliceApx;
@@ -84,14 +85,19 @@ namespace Stencil
         private bool _sliceAdvancedVisible;
 
         private bool _inputLocked;
+        private bool _isFlightScene;
         private bool _isLoadingSavedModels;
         private bool _saveDirty;
         private float _lastSaveRequestTime;
         private string _currentVesselKey;
         private string _loadedVesselKey;
+        private bool _vesselPersistenceInitialized;
         private bool _isGizmoVisible = true;
         private KeyCode _togglePanelKey = KeyCode.F5;
         private KeyCode _toggleGizmoKey = KeyCode.F6;
+        private KeyCode _increaseOpacityKey = KeyCode.RightBracket;
+        private KeyCode _decreaseOpacityKey = KeyCode.LeftBracket;
+        private KeyCode _toggleDisplayModeKey = KeyCode.F7;
         private HotkeyBindingTarget _hotkeyRecordingTarget = HotkeyBindingTarget.None;
 
         // Cached reflection for input lock (P0 fix: avoid per-call Type.GetType)
@@ -109,7 +115,10 @@ namespace Stencil
         {
             None,
             TogglePanel,
-            ToggleGizmo
+            ToggleGizmo,
+            IncreaseOpacity,
+            DecreaseOpacity,
+            ToggleDisplayMode
         }
 
         private static string T(string key, params object[] args)
@@ -119,16 +128,28 @@ namespace Stencil
 
         private void Start()
         {
+            _isFlightScene = HighLogic.LoadedSceneIsFlight;
+            DebugLog.Write("Stencil addon start begin. Scene=" + (_isFlightScene ? "Flight" : "Editor") + ".");
             _service = new EditorReferenceModelService();
             _state = new EditorWindowState();
             _controller = new EditorWindowController(_service, _state);
             _runtime = new KspReferenceModelRuntime(_service);
-            _persistence = new ReferenceModelPersistenceService();
-            _service.ModelAdded += OnReferenceModelChanged;
-            _service.ModelRemoved += OnReferenceModelRemoved;
-            _service.ModelUpdated += OnReferenceModelChanged;
+            DebugLog.Write("Stencil addon runtime initialized.");
+            if (!_isFlightScene)
+            {
+                _persistence = new ReferenceModelPersistenceService();
+                _service.ModelAdded += OnReferenceModelChanged;
+                _service.ModelRemoved += OnReferenceModelRemoved;
+                _service.ModelUpdated += OnReferenceModelChanged;
+            }
             _runtime.Start();
             _iconProvider = new StencilIconProvider();
+            if (!_isFlightScene)
+            {
+                GameEvents.onAboutToSaveShip.Add(OnAboutToSaveShip);
+                GameEvents.onEditorLoad.Add(OnEditorCraftLoaded);
+                GameEvents.onEditorRestart.Add(OnEditorRestart);
+            }
 
             _windowRect = new Rect(260f, 120f, 620f, 620f);
             _windowId = Guid.NewGuid().GetHashCode();
@@ -136,7 +157,7 @@ namespace Stencil
             _pickerWindowId = Guid.NewGuid().GetHashCode();
             _sliceRect = new Rect(900f, 600f, 560f, 520f);
             _sliceWindowId = Guid.NewGuid().GetHashCode();
-            _settingsRect = new Rect(980f, 120f, 420f, 310f);
+            _settingsRect = new Rect(980f, 120f, 420f, 430f);
             _settingsWindowId = Guid.NewGuid().GetHashCode();
             _pathInput = string.Empty;
             _pickerFiles = new string[0];
@@ -150,6 +171,7 @@ namespace Stencil
             _titleText = "Stencil v" + GetDisplayVersion() + "-Beta";
             _uiScale = 0.7f;
             _uiScaleInput = "0.70";
+            _modelBrightness = 1f;
 
             _sliceApx = "0";
             _sliceApy = "0";
@@ -164,15 +186,23 @@ namespace Stencil
             _sliceBry = "180";
             _sliceBrz = "0";
             _sliceLineColorHexInput = "#FF6B14";
-            _sliceLineWidthInput = "1";
+            _sliceLineWidthInput = "0.02";
 
             LoadEditorSettings();
+            if (_runtime != null)
+            {
+                _runtime.SetModelBrightness(_modelBrightness);
+            }
+            DebugLog.Write("Stencil addon start complete.");
         }
 
         private void Update()
         {
             EnsureAppButton();
-            HandleHotkeys();
+            if (!_isFlightScene)
+            {
+                HandleHotkeys();
+            }
             if (_runtime != null)
             {
                 _runtime.SetPointerBlockedByUi(IsPointerOverStencilWindow());
@@ -184,8 +214,11 @@ namespace Stencil
             }
 
             UpdateEditorInputLock();
-            UpdateVesselPersistence();
-            FlushAutoSaveIfNeeded(false);
+            if (!_isFlightScene)
+            {
+                UpdateVesselPersistence();
+                FlushAutoSaveIfNeeded(false);
+            }
         }
 
         private bool IsPointerOverStencilWindow()
@@ -200,7 +233,10 @@ namespace Stencil
         private void OnGUI()
         {
             EnsureStyles();
-            ProcessHotkeyRecording();
+            if (!_isFlightScene)
+            {
+                ProcessHotkeyRecording();
+            }
 
             if (_state.IsVisible)
             {
@@ -236,13 +272,19 @@ namespace Stencil
 
             RemovePanelInputLock();
 
-            FlushAutoSaveIfNeeded(true);
-
-            if (_service != null)
+            if (!_isFlightScene)
             {
-                _service.ModelAdded -= OnReferenceModelChanged;
-                _service.ModelRemoved -= OnReferenceModelRemoved;
-                _service.ModelUpdated -= OnReferenceModelChanged;
+                FlushAutoSaveIfNeeded(true);
+                GameEvents.onAboutToSaveShip.Remove(OnAboutToSaveShip);
+                GameEvents.onEditorLoad.Remove(OnEditorCraftLoaded);
+                GameEvents.onEditorRestart.Remove(OnEditorRestart);
+
+                if (_service != null)
+                {
+                    _service.ModelAdded -= OnReferenceModelChanged;
+                    _service.ModelRemoved -= OnReferenceModelRemoved;
+                    _service.ModelUpdated -= OnReferenceModelChanged;
+                }
             }
 
             if (_runtime != null)
@@ -283,21 +325,87 @@ namespace Stencil
 
         private void UpdateVesselPersistence()
         {
+            if (_vesselPersistenceInitialized)
+            {
+                return;
+            }
+
+            if (EditorLogic.fetch == null || EditorLogic.fetch.ship == null)
+            {
+                return;
+            }
+
+            _vesselPersistenceInitialized = true;
             var vesselKey = GetCurrentVesselKey();
+            if (string.IsNullOrWhiteSpace(vesselKey) || !IsCurrentCraftSaved())
+            {
+                return;
+            }
+
+            LoadVesselSetup(vesselKey);
+        }
+
+        private void OnAboutToSaveShip(ShipConstruct ship)
+        {
+            if (ship == null || _persistence == null || _service == null)
+            {
+                return;
+            }
+
+            var vesselKey = SanitizeVesselKey(ship.shipName);
             if (string.IsNullOrWhiteSpace(vesselKey))
             {
                 return;
             }
 
-            if (string.Equals(_currentVesselKey, vesselKey, StringComparison.Ordinal))
+            try
+            {
+                _persistence.SaveForVessel(vesselKey, _service.Models);
+                _currentVesselKey = vesselKey;
+                _loadedVesselKey = vesselKey;
+                _saveDirty = false;
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not save reference models for vessel " + vesselKey + ". " + ex.Message);
+            }
+        }
+
+        private void OnEditorCraftLoaded(ShipConstruct ship, CraftBrowserDialog.LoadType loadType)
+        {
+            if (loadType == CraftBrowserDialog.LoadType.Merge || ship == null)
             {
                 return;
             }
 
-            FlushAutoSaveIfNeeded(true);
-            _currentVesselKey = vesselKey;
+            _vesselPersistenceInitialized = true;
+            var vesselKey = SanitizeVesselKey(ship.shipName);
+            LoadVesselSetup(vesselKey);
+        }
 
-            if (string.Equals(_loadedVesselKey, vesselKey, StringComparison.Ordinal))
+        private void OnEditorRestart()
+        {
+            _vesselPersistenceInitialized = true;
+            _currentVesselKey = null;
+            _loadedVesselKey = null;
+            _saveDirty = false;
+            if (_service != null)
+            {
+                try
+                {
+                    _isLoadingSavedModels = true;
+                    _service.RemoveAllModels();
+                }
+                finally
+                {
+                    _isLoadingSavedModels = false;
+                }
+            }
+        }
+
+        private void LoadVesselSetup(string vesselKey)
+        {
+            if (string.IsNullOrWhiteSpace(vesselKey) || _persistence == null || _service == null)
             {
                 return;
             }
@@ -305,13 +413,15 @@ namespace Stencil
             try
             {
                 _isLoadingSavedModels = true;
+                _service.RemoveAllModels();
                 var loaded = _persistence.LoadForVessel(vesselKey, _service);
+                _currentVesselKey = vesselKey;
                 _loadedVesselKey = vesselKey;
                 _saveDirty = false;
+                _selectedForInputs = null;
                 if (loaded > 0)
                 {
                     _state.SetStatus("Loaded saved references: " + loaded.ToString(CultureInfo.InvariantCulture));
-                    _selectedForInputs = null;
                 }
             }
             catch (Exception ex)
@@ -327,6 +437,15 @@ namespace Stencil
         private void FlushAutoSaveIfNeeded(bool force)
         {
             if (!_saveDirty || _persistence == null || _service == null || string.IsNullOrWhiteSpace(_currentVesselKey))
+            {
+                return;
+            }
+
+            // Editing the title is KSP's "Save As" workflow. Keep the current
+            // setup in memory without overwriting the old craft; onAboutToSaveShip
+            // writes it under the new name when the user actually saves.
+            var visibleVesselKey = GetCurrentVesselKey();
+            if (!string.Equals(visibleVesselKey, _currentVesselKey, StringComparison.Ordinal))
             {
                 return;
             }
@@ -368,6 +487,31 @@ namespace Stencil
             {
                 DebugLog.WriteWarning("Could not resolve current vessel key. " + ex.Message);
                 return null;
+            }
+        }
+
+        private static bool IsCurrentCraftSaved()
+        {
+            try
+            {
+                if (EditorLogic.fetch == null || EditorLogic.fetch.ship == null)
+                {
+                    return false;
+                }
+
+                var shipName = EditorLogic.fetch.ship.shipName;
+                if (string.IsNullOrWhiteSpace(shipName))
+                {
+                    return false;
+                }
+
+                var savePath = ShipConstruction.GetSavePath(shipName);
+                return !string.IsNullOrWhiteSpace(savePath) && File.Exists(savePath);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not determine whether the current craft is saved. " + ex.Message);
+                return false;
             }
         }
 
@@ -428,7 +572,9 @@ namespace Stencil
                 null,
                 null,
                 null,
-                ApplicationLauncher.AppScenes.VAB | ApplicationLauncher.AppScenes.SPH,
+                ApplicationLauncher.AppScenes.VAB |
+                ApplicationLauncher.AppScenes.SPH |
+                ApplicationLauncher.AppScenes.FLIGHT,
                 iconTexture);
         }
 
@@ -478,6 +624,41 @@ namespace Stencil
             }
         }
 
+        private static Float3 GetFlightFocusPosition()
+        {
+            try
+            {
+                if (FlightCamera.fetch != null)
+                {
+                    var pivot = FlightCamera.fetch.GetPivot();
+                    if (pivot != null)
+                    {
+                        var position = pivot.position;
+                        return new Float3(position.x, position.y, position.z);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteWarning("Could not read the flight camera focus. " + ex.Message);
+            }
+
+            if (FlightGlobals.ActiveVessel != null)
+            {
+                var vesselPosition = FlightGlobals.ActiveVessel.transform.position;
+                return new Float3(vesselPosition.x, vesselPosition.y, vesselPosition.z);
+            }
+
+            var camera = Camera.main;
+            if (camera != null)
+            {
+                var fallbackPosition = camera.transform.position + camera.transform.forward * 50f;
+                return new Float3(fallbackPosition.x, fallbackPosition.y, fallbackPosition.z);
+            }
+
+            return new Float3(0f, 0f, 0f);
+        }
+
         private void HandleHotkeys()
         {
             if (_hotkeyRecordingTarget != HotkeyBindingTarget.None)
@@ -494,6 +675,50 @@ namespace Stencil
             {
                 ToggleGizmoVisibility();
             }
+
+            if (UnityEngine.Input.GetKeyDown(_increaseOpacityKey))
+            {
+                AdjustSelectedOpacity(OpacityStep);
+            }
+
+            if (UnityEngine.Input.GetKeyDown(_decreaseOpacityKey))
+            {
+                AdjustSelectedOpacity(-OpacityStep);
+            }
+
+            if (UnityEngine.Input.GetKeyDown(_toggleDisplayModeKey))
+            {
+                ToggleSelectedDisplayMode();
+            }
+        }
+
+        private void AdjustSelectedOpacity(float delta)
+        {
+            var selected = _controller.GetSelectedModelOrNull();
+            if (selected == null)
+            {
+                return;
+            }
+
+            var opacity = Mathf.Clamp01(selected.Opacity + delta);
+            _controller.SetSelectedOpacity(opacity);
+            _opacityInput = opacity.ToString("0.00", CultureInfo.InvariantCulture);
+        }
+
+        private void ToggleSelectedDisplayMode()
+        {
+            var selected = _controller.GetSelectedModelOrNull();
+            if (selected == null)
+            {
+                return;
+            }
+
+            var mode = selected.DisplayMode == ReferenceDisplayMode.OuterShell
+                ? ReferenceDisplayMode.Mixed
+                : selected.DisplayMode == ReferenceDisplayMode.Mixed
+                    ? ReferenceDisplayMode.Wireframe
+                    : ReferenceDisplayMode.OuterShell;
+            _controller.SetSelectedDisplayMode(mode);
         }
 
         private void DrawWindow(int id)
@@ -529,8 +754,15 @@ namespace Stencil
                 var ok = _controller.TryImportFromPendingPath(out importedId, out error);
                 if (ok)
                 {
-                    var importHeight = EditorDriver.editorFacility == EditorFacility.SPH ? 10f : 15f;
-                    _controller.MoveSelected(new Float3(0f, importHeight, 0f));
+                    if (_isFlightScene)
+                    {
+                        _controller.MoveSelected(GetFlightFocusPosition());
+                    }
+                    else
+                    {
+                        var importHeight = EditorDriver.editorFacility == EditorFacility.SPH ? 10f : 15f;
+                        _controller.MoveSelected(new Float3(0f, importHeight, 0f));
+                    }
                 }
             }
             GUI.enabled = true;
@@ -600,10 +832,10 @@ namespace Stencil
                 DrawNumberAdjustRow(
                     ref _scaleInput,
                     ScaleStep,
-                    0.001f,
+                    0.000001f,
                     float.MaxValue,
                     functionValue => _controller.SetSelectedUniformScale(functionValue),
-                    "0.###");
+                    "0.######");
 
                 GUILayout.Space(4f);
                 GUILayout.Label(T("label.quickAlign"), _labelStyle);
@@ -619,14 +851,23 @@ namespace Stencil
                 GUILayout.EndHorizontal();
 
                 GUILayout.Space(4f);
-                GUILayout.Label(T("label.displayMode"), _labelStyle);
+                GUILayout.BeginVertical(GUI.skin.box);
+                GUILayout.Label(T("label.appearance"), _labelStyle);
                 GUILayout.BeginHorizontal();
-                if (GUILayout.Button("Outer", _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.OuterShell); }
-                if (GUILayout.Button("Mixed", _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.Mixed); }
+                if (GUILayout.Button(T("display.outerShell"), _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.OuterShell); }
+                if (GUILayout.Button(T("display.transparent"), _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.Mixed); }
+                if (GUILayout.Button(T("display.wireframe"), _buttonStyle)) { _controller.SetSelectedDisplayMode(ReferenceDisplayMode.Wireframe); }
                 GUILayout.EndHorizontal();
 
+                if (GUILayout.Button(
+                    selected.RenderTextures ? T("button.texturesOn") : T("button.texturesOff"),
+                    _buttonStyle))
+                {
+                    _controller.SetSelectedTextureRendering(!selected.RenderTextures);
+                }
+
                 GUILayout.Space(4f);
-                GUILayout.Label(T("label.color"), _labelStyle);
+                GUILayout.Label(T("label.untexturedColor"), _labelStyle);
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button(T("button.colorPicker"), _buttonStyle)) _colorPickerVisible = !_colorPickerVisible;
                 if (GUILayout.Button(T("color.white"), _buttonStyle)) ApplyPresetColor("#FFFFFF");
@@ -636,6 +877,7 @@ namespace Stencil
                 if (GUILayout.Button(T("button.applyColor"), _buttonStyle)) ApplySelectedColorFromHex();
                 GUILayout.EndHorizontal();
                 if (_colorPickerVisible) DrawColorWheel(false);
+                GUILayout.EndVertical();
 
                 if (GUILayout.Button(T("button.sliceWindow"), _buttonStyle))
                 {
@@ -677,14 +919,42 @@ namespace Stencil
             GUILayout.EndHorizontal();
 
             GUILayout.Space(6f);
+            GUILayout.Label(T("settings.modelBrightness"), _labelStyle);
+            GUILayout.BeginHorizontal();
+            var brightness = GUILayout.HorizontalSlider(
+                _modelBrightness,
+                0.25f,
+                3f,
+                GUILayout.ExpandWidth(true));
+            GUILayout.Label(
+                _modelBrightness.ToString("0.00", CultureInfo.InvariantCulture),
+                _labelStyle,
+                GUILayout.Width(62f));
+            GUILayout.EndHorizontal();
+            if (Math.Abs(brightness - _modelBrightness) > 0.001f)
+            {
+                SetModelBrightness(brightness);
+            }
+
+            GUILayout.Space(6f);
             GUILayout.Label(T("settings.gizmo"), _labelStyle);
             DrawSettingsToggleRow(T("settings.showGizmo"), _isGizmoVisible, ToggleGizmoVisibility, 130f);
             DrawSettingsToggleRow(T("settings.flipWinding"), _runtime != null && _runtime.WindingFlipped, ToggleWinding, 130f);
 
             GUILayout.Space(6f);
             GUILayout.Label(T("settings.shortcuts"), _labelStyle);
-            DrawHotkeyRecordRow(T("settings.mainPanel"), _togglePanelKey, HotkeyBindingTarget.TogglePanel, 130f);
-            DrawHotkeyRecordRow(T("settings.transformGizmo"), _toggleGizmoKey, HotkeyBindingTarget.ToggleGizmo, 130f);
+            if (_isFlightScene)
+            {
+                GUILayout.Label(T("settings.shortcutsDisabledInFlight"), _labelStyle);
+            }
+            else
+            {
+                DrawHotkeyRecordRow(T("settings.mainPanel"), _togglePanelKey, HotkeyBindingTarget.TogglePanel, 130f);
+                DrawHotkeyRecordRow(T("settings.transformGizmo"), _toggleGizmoKey, HotkeyBindingTarget.ToggleGizmo, 130f);
+                DrawHotkeyRecordRow(T("settings.opacityIncrease"), _increaseOpacityKey, HotkeyBindingTarget.IncreaseOpacity, 130f);
+                DrawHotkeyRecordRow(T("settings.opacityDecrease"), _decreaseOpacityKey, HotkeyBindingTarget.DecreaseOpacity, 130f);
+                DrawHotkeyRecordRow(T("settings.toggleDisplayMode"), _toggleDisplayModeKey, HotkeyBindingTarget.ToggleDisplayMode, 130f);
+            }
 
             GUILayout.Space(6f);
             GUILayout.BeginHorizontal();
@@ -729,8 +999,7 @@ namespace Stencil
             GUILayout.BeginVertical();
 
             var folder = ModAssets.GetModelScanFolderPath();
-            GUILayout.Label(T("label.folder", folder), _labelStyle);
-            GUILayout.Label(T("label.tipPutFiles"), _labelStyle);
+            GUILayout.Label(folder, _labelStyle);
 
             if (GUILayout.Button(T("button.refresh"), _buttonStyle))
             {
@@ -747,11 +1016,11 @@ namespace Stencil
                 for (var i = 0; i < _pickerFiles.Length; i++)
                 {
                     var filePath = _pickerFiles[i];
-                    if (GUILayout.Button(Path.GetFileName(filePath), _buttonStyle))
+                    if (GUILayout.Button(GetPickerDisplayPath(filePath), _buttonStyle))
                     {
                         _pathInput = filePath;
                         _state.PendingImportPath = filePath;
-                        _state.SetStatus(T("status.selected", Path.GetFileName(filePath)));
+                        _state.SetStatus(T("status.selected", GetPickerDisplayPath(filePath)));
                         _isPickerVisible = false;
                     }
                 }
@@ -789,6 +1058,13 @@ namespace Stencil
             }
 
             EnsureSelectedInputs(selected);
+
+            if (GUILayout.Button(
+                selected.RenderTextures ? T("button.texturesOn") : T("button.texturesOff"),
+                _buttonStyle))
+            {
+                _controller.SetSelectedTextureRendering(!selected.RenderTextures);
+            }
 
             GUILayout.Label(T("slice.mode"), _labelStyle);
             GUILayout.BeginHorizontal();
@@ -959,8 +1235,9 @@ namespace Stencil
             if (GUILayout.Button(T("button.applyColor"), _buttonStyle)) ApplySelectedSliceLineColorFromHex();
             GUILayout.EndHorizontal();
             if (_sliceColorPickerVisible) DrawColorWheel(true);
+            GUILayout.Label(T("slice.lineWidthWorld"), _labelStyle);
             GUILayout.BeginHorizontal();
-            _sliceLineWidthInput = DrawLargeTextField(_sliceLineWidthInput ?? "1");
+            _sliceLineWidthInput = DrawLargeTextField(_sliceLineWidthInput ?? "0.02");
             if (GUILayout.Button(T("slice.applyWidth"), _buttonStyle)) TryApplySelectedSliceLineWidthFromInput(true);
             GUILayout.EndHorizontal();
         }
@@ -1072,7 +1349,7 @@ namespace Stencil
 
             _selectedForInputs = selected.Id;
             _opacityInput = selected.Opacity.ToString("0.00", CultureInfo.InvariantCulture);
-            _scaleInput = selected.Transform.Scale.X.ToString("0.###", CultureInfo.InvariantCulture);
+            _scaleInput = selected.Transform.Scale.X.ToString("0.######", CultureInfo.InvariantCulture);
             _colorHexInput = ToHexColor(selected.TintColor);
 
             _sliceApx = selected.SlicePlane1Position.X.ToString("0.###", CultureInfo.InvariantCulture);
@@ -1332,7 +1609,7 @@ namespace Stencil
             else
             {
                 step = ParseFloatOrDefault(_rotateStepInput, 15f);
-                step = Mathf.Max(0.1f, step);
+                step = Mathf.Max(0.001f, step);
             }
 
             GUILayout.BeginHorizontal();
@@ -1386,11 +1663,27 @@ namespace Stencil
             }
         }
 
+        private void SetModelBrightness(float brightness, bool saveSettings = true)
+        {
+            _modelBrightness = Mathf.Clamp(brightness, 0.25f, 3f);
+            if (_runtime != null)
+            {
+                _runtime.SetModelBrightness(_modelBrightness);
+            }
+            if (saveSettings)
+            {
+                SaveEditorSettings();
+            }
+        }
+
         private void ResetEditorSettings()
         {
             _hotkeyRecordingTarget = HotkeyBindingTarget.None;
             _togglePanelKey = KeyCode.F5;
             _toggleGizmoKey = KeyCode.F6;
+            _increaseOpacityKey = KeyCode.RightBracket;
+            _decreaseOpacityKey = KeyCode.LeftBracket;
+            _toggleDisplayModeKey = KeyCode.F7;
             _isGizmoVisible = true;
 
             if (_runtime != null)
@@ -1400,6 +1693,7 @@ namespace Stencil
             }
 
             SetUiScale(0.7f, false);
+            SetModelBrightness(1f, false);
             SaveEditorSettings();
             _state.SetStatus("Settings restored to defaults.");
         }
@@ -1491,7 +1785,12 @@ namespace Stencil
             _labelStyle = new GUIStyle(GUI.skin.label);
             _labelStyle.fontSize = scaledFontSize;
 
-            _windowStyle = new GUIStyle(GUI.skin.window);
+            // Keep the existing IMGUI contents, but use KSP's own window chrome
+            // for the outer panel frame and title bar.
+            var kspWindowStyle = HighLogic.Skin != null
+                ? HighLogic.Skin.window
+                : GUI.skin.window;
+            _windowStyle = new GUIStyle(kspWindowStyle);
             _windowStyle.fontSize = scaledFontSize;
 
             _buttonStyle = new GUIStyle(GUI.skin.button);
@@ -1508,17 +1807,44 @@ namespace Stencil
             var folder = ModAssets.GetModelScanFolderPath();
             Directory.CreateDirectory(folder);
 
-            var patterns = new[] { "*.stl", "*.obj" };
             var files = new List<string>();
-            for (var i = 0; i < patterns.Length; i++)
+            var pendingFolders = new Stack<string>();
+            pendingFolders.Push(folder);
+            while (pendingFolders.Count > 0)
             {
-                var found = Directory.GetFiles(folder, patterns[i], SearchOption.TopDirectoryOnly);
-                if (found != null && found.Length > 0)
+                var currentFolder = pendingFolders.Pop();
+                try
                 {
-                    files.AddRange(found);
+                    var found = Directory.GetFiles(currentFolder, "*", SearchOption.TopDirectoryOnly);
+                    for (var i = 0; i < found.Length; i++)
+                    {
+                        var extension = Path.GetExtension(found[i]);
+                        if (string.Equals(extension, ".stl", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(extension, ".obj", StringComparison.OrdinalIgnoreCase))
+                        {
+                            files.Add(found[i]);
+                        }
+                    }
+
+                    var childFolders = Directory.GetDirectories(currentFolder, "*", SearchOption.TopDirectoryOnly);
+                    for (var i = 0; i < childFolders.Length; i++)
+                    {
+                        var attributes = File.GetAttributes(childFolders[i]);
+                        if ((attributes & FileAttributes.ReparsePoint) == 0)
+                        {
+                            pendingFolders.Push(childFolders[i]);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.WriteWarning(
+                        "Skipping model folder during recursive scan: " +
+                        currentFolder + ". " + ex.Message);
                 }
             }
 
+            files.Sort(StringComparer.OrdinalIgnoreCase);
             _pickerFiles = files.ToArray();
             if (_pickerFiles.Length == 0)
             {
@@ -1528,6 +1854,22 @@ namespace Stencil
             {
                 _state.SetStatus(T("status.filesFound", _pickerFiles.Length.ToString(CultureInfo.InvariantCulture)));
             }
+        }
+
+        private static string GetPickerDisplayPath(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                return string.Empty;
+            }
+
+            var folder = Path.GetFullPath(ModAssets.GetModelScanFolderPath())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var fullPath = Path.GetFullPath(filePath);
+            var prefix = folder + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                ? fullPath.Substring(prefix.Length)
+                : Path.GetFileName(fullPath);
         }
 
         private void UpdateEditorInputLock()
@@ -1622,6 +1964,27 @@ namespace Stencil
             {
                 _toggleGizmoKey = keyCode;
                 SaveEditorSettings();
+                return;
+            }
+
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.IncreaseOpacity)
+            {
+                _increaseOpacityKey = keyCode;
+                SaveEditorSettings();
+                return;
+            }
+
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.DecreaseOpacity)
+            {
+                _decreaseOpacityKey = keyCode;
+                SaveEditorSettings();
+                return;
+            }
+
+            if (_hotkeyRecordingTarget == HotkeyBindingTarget.ToggleDisplayMode)
+            {
+                _toggleDisplayModeKey = keyCode;
+                SaveEditorSettings();
             }
         }
 
@@ -1648,7 +2011,10 @@ namespace Stencil
                 var method = _appButton.GetType().GetMethod(on ? "SetTrue" : "SetFalse", new[] { typeof(bool) });
                 if (method != null)
                 {
-                    method.Invoke(_appButton, new object[] { on });
+                    // The argument controls whether ApplicationLauncher invokes the
+                    // button callback. Invoking it here would recurse through
+                    // ShowMainPanel/HideMainPanel while merely syncing visual state.
+                    method.Invoke(_appButton, new object[] { false });
                 }
             }
             catch (Exception ex)
@@ -1666,6 +2032,7 @@ namespace Stencil
         {
             try
             {
+                var migratedOpacityShortcuts = false;
                 var path = GetEditorSettingsPath();
                 if (!File.Exists(path))
                 {
@@ -1680,9 +2047,13 @@ namespace Stencil
 
                 var panelKey = root.GetValue("togglePanelKey");
                 var gizmoKey = root.GetValue("toggleGizmoKey");
+                var increaseOpacityKey = root.GetValue("increaseOpacityKey");
+                var decreaseOpacityKey = root.GetValue("decreaseOpacityKey");
+                var toggleDisplayModeKey = root.GetValue("toggleDisplayModeKey");
                 var gizmoVisible = root.GetValue("gizmoVisible");
                 var windingFlipped = root.GetValue("windingFlipped");
                 var uiScale = root.GetValue("uiScale");
+                var modelBrightness = root.GetValue("modelBrightness");
 
                 if (!string.IsNullOrWhiteSpace(panelKey) && TryParseKeyCode(panelKey, out var panelKeyCode))
                 {
@@ -1692,6 +2063,23 @@ namespace Stencil
                 if (!string.IsNullOrWhiteSpace(gizmoKey) && TryParseKeyCode(gizmoKey, out var gizmoKeyCode))
                 {
                     _toggleGizmoKey = gizmoKeyCode;
+                }
+
+                if (!string.IsNullOrWhiteSpace(increaseOpacityKey) && TryParseKeyCode(increaseOpacityKey, out var increaseKeyCode))
+                {
+                    _increaseOpacityKey = increaseKeyCode == KeyCode.PageUp ? KeyCode.RightBracket : increaseKeyCode;
+                    migratedOpacityShortcuts |= increaseKeyCode == KeyCode.PageUp;
+                }
+
+                if (!string.IsNullOrWhiteSpace(decreaseOpacityKey) && TryParseKeyCode(decreaseOpacityKey, out var decreaseKeyCode))
+                {
+                    _decreaseOpacityKey = decreaseKeyCode == KeyCode.PageDown ? KeyCode.LeftBracket : decreaseKeyCode;
+                    migratedOpacityShortcuts |= decreaseKeyCode == KeyCode.PageDown;
+                }
+
+                if (!string.IsNullOrWhiteSpace(toggleDisplayModeKey) && TryParseKeyCode(toggleDisplayModeKey, out var displayModeKeyCode))
+                {
+                    _toggleDisplayModeKey = displayModeKeyCode;
                 }
 
                 bool visible;
@@ -1709,7 +2097,18 @@ namespace Stencil
                 float savedScale;
                 if (float.TryParse(uiScale, NumberStyles.Float, CultureInfo.InvariantCulture, out savedScale))
                 {
-                    SetUiScale(savedScale);
+                    SetUiScale(savedScale, false);
+                }
+
+                float savedBrightness;
+                if (float.TryParse(modelBrightness, NumberStyles.Float, CultureInfo.InvariantCulture, out savedBrightness))
+                {
+                    SetModelBrightness(savedBrightness, false);
+                }
+
+                if (migratedOpacityShortcuts)
+                {
+                    SaveEditorSettings();
                 }
             }
             catch (Exception ex)
@@ -1731,9 +2130,13 @@ namespace Stencil
                 var root = new ConfigNode("STENCIL_EDITOR_SETTINGS");
                 root.AddValue("togglePanelKey", _togglePanelKey.ToString());
                 root.AddValue("toggleGizmoKey", _toggleGizmoKey.ToString());
+                root.AddValue("increaseOpacityKey", _increaseOpacityKey.ToString());
+                root.AddValue("decreaseOpacityKey", _decreaseOpacityKey.ToString());
+                root.AddValue("toggleDisplayModeKey", _toggleDisplayModeKey.ToString());
                 root.AddValue("gizmoVisible", _isGizmoVisible.ToString());
                 root.AddValue("windingFlipped", (_runtime != null && _runtime.WindingFlipped).ToString());
                 root.AddValue("uiScale", _uiScale.ToString("0.00", CultureInfo.InvariantCulture));
+                root.AddValue("modelBrightness", _modelBrightness.ToString("0.00", CultureInfo.InvariantCulture));
                 root.Save(GetEditorSettingsPath());
             }
             catch (Exception ex)
@@ -1766,6 +2169,8 @@ namespace Stencil
             mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_PAD_PICK_COPY");
             mask |= TryGetControlTypesValue(_controlTypesType, "EDITOR_GIZMO_TOOLS");
             mask |= TryGetControlTypesValue(_controlTypesType, "CAMERACONTROLS");
+            mask |= TryGetControlTypesValue(_controlTypesType, "ALL_SHIP_CONTROLS");
+            mask |= TryGetControlTypesValue(_controlTypesType, "KEYBOARDINPUT");
 
             if (mask == 0)
             {
@@ -1846,6 +2251,16 @@ namespace Stencil
                 DebugLog.WriteWarning("ControlTypes reflection lookup failed for '" + name + "'. " + ex.Message);
                 return 0;
             }
+        }
+    }
+
+    [KSPAddon(KSPAddon.Startup.Flight, false)]
+    public sealed class StencilFlightAddon : MonoBehaviour
+    {
+        private void Awake()
+        {
+            gameObject.AddComponent<StencilEditorAddon>();
+            Destroy(this);
         }
     }
 }
